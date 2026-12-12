@@ -4,7 +4,7 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width,initial-scale=1.0,maximum-scale=1.0,user-scalable=no">
-    <link rel="icon" href="/spiffs/favicon.ico" type="image/x-icon">
+    <link rel="icon" href="/favicon.ico" type="image/x-icon">
     <title>Брелок</title>
     <style>
         * {
@@ -164,15 +164,29 @@
         <div class="msg" id="msg"></div>
     </div>
     <script>
-        var b = document.getElementById('btn'), m = document.getElementById('msg');
+        var b = document.getElementById('btn'), m = document.getElementById('msg'), t = null;
+        function resetMsg() {
+            clearTimeout(t);
+            t = setTimeout(function () { m.textContent = ''; m.className = 'msg'; }, 5000);
+        }
         function beep() {
-            b.className = 'btn btn-busy'; b.textContent = '⏳ Сигнал...'; m.className = 'msg';
-            fetch('/beep',{method:'POST',headers:{'X-Requested-With':'fetch'}}).then(function (r) { return r.json() }).then(function (j) {
-                if (j.status === 'started') { m.textContent = '✅ Пищит 45 сек!'; m.className = 'msg msg-ok' }
-                else if (j.status === 'error') { m.textContent = '❌ Ошибка'; m.className = 'msg msg-err' }
-                else { m.textContent = '⚠️ Уже пищит'; m.className = 'msg msg-busy' }
-                b.textContent = '🔊 Найти брелок'; b.className = 'btn'; setTimeout(function () { m.textContent = ''; m.className = 'msg' }, 5000)
-            }).catch(function () { m.textContent = '❌ Ошибка'; m.className = 'msg msg-err'; b.textContent = '🔊 Найти брелок'; b.className = 'btn'; setTimeout(function () { m.textContent = ''; m.className = 'msg' }, 5000) })
+            clearTimeout(t);
+            b.disabled = true;
+            b.className = 'btn btn-busy'; b.textContent = '⏳ Сигнал...'; m.className = 'msg'; m.textContent = '';
+            fetch('/beep',{method:'POST',headers:{'X-Requested-With':'fetch'}}).then(function (r) {
+                if (!r.ok && r.status !== 429) throw new Error('HTTP ' + r.status);
+                return r.json();
+            }).then(function (j) {
+                if (j.status === 'started') { m.textContent = '✅ Пищит 45 сек!'; m.className = 'msg msg-ok'; }
+                else if (j.status === 'error') { m.textContent = '❌ Ошибка'; m.className = 'msg msg-err'; }
+                else { m.textContent = '⚠️ Уже пищит'; m.className = 'msg msg-busy'; }
+                b.disabled = false; b.textContent = '🔊 Найти брелок'; b.className = 'btn';
+                resetMsg();
+            }).catch(function () {
+                m.textContent = '❌ Ошибка'; m.className = 'msg msg-err';
+                b.disabled = false; b.textContent = '🔊 Найти брелок'; b.className = 'btn';
+                resetMsg();
+            });
         }
     </script>
 </body>

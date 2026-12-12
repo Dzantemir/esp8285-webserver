@@ -36,7 +36,9 @@ typedef struct {
     FATFS fs;           /* fatfs library FS structure */
     char tmp_path_buf[FILENAME_MAX+3];  /* temporary buffer used to prepend drive name to the path */
     char tmp_path_buf2[FILENAME_MAX+3]; /* as above; used in functions which take two path arguments */
+#if !FF_FS_READONLY && FF_FS_MINIMIZE <= 2
     bool *o_append;  /* O_APPEND is stored here for each max_files entries (because O_APPEND is not compatible with FA_OPEN_APPEND) */
+#endif
     FIL files[0];   /* array with max_files entries; must be the final member of the structure */
 } vfs_fat_ctx_t;
 
@@ -69,30 +71,44 @@ typedef union {
 
 static const char* TAG = "vfs_fat";
 
-static ssize_t vfs_fat_write(void* p, int fd, const void * data, size_t size);
-static off_t vfs_fat_lseek(void* p, int fd, off_t size, int mode);
 static ssize_t vfs_fat_read(void* ctx, int fd, void * dst, size_t size);
-static ssize_t vfs_fat_pread(void *ctx, int fd, void *dst, size_t size, off_t offset);
-static ssize_t vfs_fat_pwrite(void *ctx, int fd, const void *src, size_t size, off_t offset);
 static int vfs_fat_open(void* ctx, const char * path, int flags, int mode);
 static int vfs_fat_close(void* ctx, int fd);
 static int vfs_fat_fstat(void* ctx, int fd, struct stat * st);
+#if FF_FS_MINIMIZE <= 2
+static off_t vfs_fat_lseek(void* p, int fd, off_t size, int mode);
+static ssize_t vfs_fat_pread(void *ctx, int fd, void *dst, size_t size, off_t offset);
+#endif
+#if FF_FS_MINIMIZE == 0
 static int vfs_fat_stat(void* ctx, const char * path, struct stat * st);
-static int vfs_fat_fsync(void* ctx, int fd);
-static int vfs_fat_link(void* ctx, const char* n1, const char* n2);
-static int vfs_fat_unlink(void* ctx, const char *path);
-static int vfs_fat_rename(void* ctx, const char *src, const char *dst);
+static int vfs_fat_access(void* ctx, const char *path, int amode);
+#endif
+#if FF_FS_MINIMIZE <= 1
 static DIR* vfs_fat_opendir(void* ctx, const char* name);
+static int vfs_fat_closedir(void* ctx, DIR* pdir);
 static struct dirent* vfs_fat_readdir(void* ctx, DIR* pdir);
 static int vfs_fat_readdir_r(void* ctx, DIR* pdir, struct dirent* entry, struct dirent** out_dirent);
-static long vfs_fat_telldir(void* ctx, DIR* pdir);
 static void vfs_fat_seekdir(void* ctx, DIR* pdir, long offset);
-static int vfs_fat_closedir(void* ctx, DIR* pdir);
+static long vfs_fat_telldir(void* ctx, DIR* pdir);
+#endif
+#if !FF_FS_READONLY
+static ssize_t vfs_fat_write(void* p, int fd, const void * data, size_t size);
+static int vfs_fat_fsync(void* ctx, int fd);
+static int vfs_fat_link(void* ctx, const char* n1, const char* n2);
+#endif
+#if !FF_FS_READONLY && FF_FS_MINIMIZE <= 2
+static ssize_t vfs_fat_pwrite(void *ctx, int fd, const void *src, size_t size, off_t offset);
+#endif
+#if !FF_FS_READONLY && FF_FS_MINIMIZE == 0
+static int vfs_fat_unlink(void* ctx, const char *path);
+static int vfs_fat_rename(void* ctx, const char *src, const char *dst);
 static int vfs_fat_mkdir(void* ctx, const char* name, mode_t mode);
 static int vfs_fat_rmdir(void* ctx, const char* name);
-static int vfs_fat_access(void* ctx, const char *path, int amode);
 static int vfs_fat_truncate(void* ctx, const char *path, off_t length);
+#endif
+#if !FF_FS_READONLY && FF_USE_CHMOD
 static int vfs_fat_utime(void* ctx, const char *path, const struct utimbuf *times);
+#endif
 
 static vfs_fat_ctx_t* s_fat_ctxs[FF_VOLUMES] = { NULL, NULL };
 //backwards-compatibility with esp_vfs_fat_unregister()
@@ -132,50 +148,75 @@ esp_err_t esp_vfs_fat_register(const char* base_path, const char* fat_drive, siz
 
     const esp_vfs_t vfs = {
         .flags = ESP_VFS_FLAG_CONTEXT_PTR,
-        .write_p = &vfs_fat_write,
-        .lseek_p = &vfs_fat_lseek,
+        // Register only the operations enabled in the FatFs core.
         .read_p = &vfs_fat_read,
-        .pread_p = &vfs_fat_pread,
-        .pwrite_p = &vfs_fat_pwrite,
         .open_p = &vfs_fat_open,
         .close_p = &vfs_fat_close,
         .fstat_p = &vfs_fat_fstat,
+#if FF_FS_MINIMIZE <= 2
+        .lseek_p = &vfs_fat_lseek,
+        .pread_p = &vfs_fat_pread,
+#endif
+#if FF_FS_MINIMIZE == 0
         .stat_p = &vfs_fat_stat,
-        .fsync_p = &vfs_fat_fsync,
-        .link_p = &vfs_fat_link,
-        .unlink_p = &vfs_fat_unlink,
-        .rename_p = &vfs_fat_rename,
+        .access_p = &vfs_fat_access,
+#endif
+#if FF_FS_MINIMIZE <= 1
         .opendir_p = &vfs_fat_opendir,
         .closedir_p = &vfs_fat_closedir,
         .readdir_p = &vfs_fat_readdir,
         .readdir_r_p = &vfs_fat_readdir_r,
         .seekdir_p = &vfs_fat_seekdir,
         .telldir_p = &vfs_fat_telldir,
+#endif
+#if !FF_FS_READONLY
+        .write_p = &vfs_fat_write,
+        .fsync_p = &vfs_fat_fsync,
+        .link_p = &vfs_fat_link,
+#endif
+#if !FF_FS_READONLY && FF_FS_MINIMIZE <= 2
+        .pwrite_p = &vfs_fat_pwrite,
+#endif
+#if !FF_FS_READONLY && FF_FS_MINIMIZE == 0
+        .unlink_p = &vfs_fat_unlink,
+        .rename_p = &vfs_fat_rename,
         .mkdir_p = &vfs_fat_mkdir,
         .rmdir_p = &vfs_fat_rmdir,
-        .access_p = &vfs_fat_access,
         .truncate_p = &vfs_fat_truncate,
+#endif
+#if !FF_FS_READONLY && FF_USE_CHMOD
         .utime_p = &vfs_fat_utime,
+#endif
     };
     size_t ctx_size = sizeof(vfs_fat_ctx_t) + max_files * sizeof(FIL);
+
+// ESP_LOGI(TAG, "FAT %s: tiny=%u max_ss=%u files=%u FIL=%u ctx=%u",/////--------------------------временно
+//          base_path, (unsigned)FF_FS_TINY, (unsigned)FF_MAX_SS,
+//          (unsigned)max_files, (unsigned)sizeof(FIL), (unsigned)ctx_size);
+
+
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ff_memalloc(ctx_size);
     if (fat_ctx == NULL) {
         return ESP_ERR_NO_MEM;
     }
     memset(fat_ctx, 0, ctx_size);
+#if !FF_FS_READONLY && FF_FS_MINIMIZE <= 2
     fat_ctx->o_append = ff_memalloc(max_files * sizeof(bool));
     if (fat_ctx->o_append == NULL) {
         free(fat_ctx);
         return ESP_ERR_NO_MEM;
     }
     memset(fat_ctx->o_append, 0, max_files * sizeof(bool));
+#endif
     fat_ctx->max_files = max_files;
     strlcpy(fat_ctx->fat_drive, fat_drive, sizeof(fat_ctx->fat_drive));
     strlcpy(fat_ctx->base_path, base_path, sizeof(fat_ctx->base_path));
 
     esp_err_t err = esp_vfs_register(base_path, &vfs, fat_ctx);
     if (err != ESP_OK) {
+#if !FF_FS_READONLY && FF_FS_MINIMIZE <= 2
         free(fat_ctx->o_append);
+#endif
         free(fat_ctx);
         return err;
     }
@@ -206,7 +247,9 @@ esp_err_t esp_vfs_fat_unregister_path(const char* base_path)
     if (s_fat_ctx == fat_ctx) {
         s_fat_ctx = NULL;
     }
+#if !FF_FS_READONLY && FF_FS_MINIMIZE <= 2
     free(fat_ctx->o_append);
+#endif
     free(fat_ctx);
     s_fat_ctxs[ctx] = NULL;
     return ESP_OK;
@@ -222,6 +265,7 @@ static int get_next_fd(vfs_fat_ctx_t* fat_ctx)
     return -1;
 }
 
+#if !FF_FS_READONLY
 static int fat_mode_conv(int m)
 {
     int res = 0;
@@ -244,6 +288,7 @@ static int fat_mode_conv(int m)
     }
     return res;
 }
+#endif
 
 static int fresult_to_errno(FRESULT fr)
 {
@@ -300,6 +345,23 @@ static void prepend_drive_to_path(vfs_fat_ctx_t * ctx, const char ** path, const
 static int vfs_fat_open(void* ctx, const char * path, int flags, int mode)
 {
     ESP_LOGV(TAG, "%s: path=\"%s\", flags=%x, mode=%x", __func__, path, flags, mode);
+#if FF_FS_READONLY
+    // FatFs masks out write/create flags in RO; don't silently open for reading.
+    if ((flags & O_ACCMODE) != O_RDONLY || (flags & (O_CREAT | O_TRUNC | O_APPEND))) {
+        errno = EROFS;
+        return -1;
+    }
+    const int fat_mode = FA_READ;
+#else
+#if FF_FS_MINIMIZE > 2
+    // VFS append needs f_lseek() before each write.
+    if (flags & O_APPEND) {
+        errno = ENOSYS;
+        return -1;
+    }
+#endif
+    const int fat_mode = fat_mode_conv(flags);
+#endif
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
     _lock_acquire(&fat_ctx->lock);
     prepend_drive_to_path(fat_ctx, &path, NULL);
@@ -310,7 +372,7 @@ static int vfs_fat_open(void* ctx, const char * path, int flags, int mode)
         errno = ENFILE;
         return -1;
     }
-    FRESULT res = f_open(&fat_ctx->files[fd], path, fat_mode_conv(flags));
+    FRESULT res = f_open(&fat_ctx->files[fd], path, fat_mode);
     if (res != FR_OK) {
         file_cleanup(fat_ctx, fd);
         _lock_release(&fat_ctx->lock);
@@ -318,6 +380,7 @@ static int vfs_fat_open(void* ctx, const char * path, int flags, int mode)
         errno = fresult_to_errno(res);
         return -1;
     }
+#if !FF_FS_READONLY && FF_FS_MINIMIZE <= 2
     // O_APPEND need to be stored because it is not compatible with FA_OPEN_APPEND:
     //  - FA_OPEN_APPEND means to jump to the end of file only after open()
     //  - O_APPEND means to jump to the end only before each write()
@@ -325,10 +388,12 @@ static int vfs_fat_open(void* ctx, const char * path, int flags, int mode)
     // therefore this flag is stored here (at this VFS level) in order to save
     // memory.
     fat_ctx->o_append[fd] = (flags & O_APPEND) == O_APPEND;
+#endif
     _lock_release(&fat_ctx->lock);
     return fd;
 }
 
+#if !FF_FS_READONLY
 static ssize_t vfs_fat_write(void* ctx, int fd, const void * data, size_t size)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
@@ -344,6 +409,7 @@ static ssize_t vfs_fat_write(void* ctx, int fd, const void * data, size_t size)
         return -1;
     }
     FRESULT res;
+#if !FF_FS_READONLY && FF_FS_MINIMIZE <= 2
     if (fat_ctx->o_append[fd]) {
         if ((res = f_lseek(file, f_size(file))) != FR_OK) {
             _lock_release(&fat_ctx->lock);
@@ -352,6 +418,7 @@ static ssize_t vfs_fat_write(void* ctx, int fd, const void * data, size_t size)
             return -1;
         }
     }
+#endif
     unsigned written = 0;
     res = f_write(file, data, size, &written);
     _lock_release(&fat_ctx->lock);
@@ -364,6 +431,7 @@ static ssize_t vfs_fat_write(void* ctx, int fd, const void * data, size_t size)
     }
     return written;
 }
+#endif
 
 static ssize_t vfs_fat_read(void* ctx, int fd, void * dst, size_t size)
 {
@@ -392,6 +460,7 @@ static ssize_t vfs_fat_read(void* ctx, int fd, void * dst, size_t size)
     return read;
 }
 
+#if FF_FS_MINIMIZE <= 2
 static ssize_t vfs_fat_pread(void *ctx, int fd, void *dst, size_t size, off_t offset)
 {
     ssize_t ret = -1;
@@ -438,7 +507,9 @@ pread_release:
     _lock_release(&fat_ctx->lock);
     return ret;
 }
+#endif
 
+#if !FF_FS_READONLY && FF_FS_MINIMIZE <= 2
 static ssize_t vfs_fat_pwrite(void *ctx, int fd, const void *src, size_t size, off_t offset)
 {
     ssize_t ret = -1;
@@ -485,7 +556,9 @@ pwrite_release:
     _lock_release(&fat_ctx->lock);
     return ret;
 }
+#endif
 
+#if !FF_FS_READONLY
 static int vfs_fat_fsync(void* ctx, int fd)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
@@ -510,6 +583,7 @@ static int vfs_fat_fsync(void* ctx, int fd)
     }
     return rc;
 }
+#endif
 
 static int vfs_fat_close(void* ctx, int fd)
 {
@@ -537,6 +611,7 @@ static int vfs_fat_close(void* ctx, int fd)
     return rc;
 }
 
+#if FF_FS_MINIMIZE <= 2
 static off_t vfs_fat_lseek(void* ctx, int fd, off_t offset, int mode)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
@@ -579,6 +654,7 @@ static off_t vfs_fat_lseek(void* ctx, int fd, off_t offset, int mode)
     }
     return new_pos;
 }
+#endif
 
 static int vfs_fat_fstat(void* ctx, int fd, struct stat * st)
 {
@@ -602,6 +678,7 @@ static int vfs_fat_fstat(void* ctx, int fd, struct stat * st)
     return 0;
 }
 
+#if FF_FS_MINIMIZE == 0
 static inline mode_t get_stat_mode(bool is_dir)
 {
     return S_IRWXU | S_IRWXG | S_IRWXO |
@@ -653,7 +730,9 @@ static int vfs_fat_stat(void* ctx, const char * path, struct stat * st)
     st->st_ctime = 0;
     return 0;
 }
+#endif
 
+#if !FF_FS_READONLY && FF_FS_MINIMIZE == 0
 static int vfs_fat_unlink(void* ctx, const char *path)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
@@ -668,7 +747,9 @@ static int vfs_fat_unlink(void* ctx, const char *path)
     }
     return 0;
 }
+#endif
 
+#if !FF_FS_READONLY
 static int vfs_fat_link(void* ctx, const char* n1, const char* n2)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
@@ -735,7 +816,9 @@ fail1:
     }
     return 0;
 }
+#endif
 
+#if !FF_FS_READONLY && FF_FS_MINIMIZE == 0
 static int vfs_fat_rename(void* ctx, const char *src, const char *dst)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
@@ -750,7 +833,9 @@ static int vfs_fat_rename(void* ctx, const char *src, const char *dst)
     }
     return 0;
 }
+#endif
 
+#if FF_FS_MINIMIZE <= 1
 static DIR* vfs_fat_opendir(void* ctx, const char* name)
 {
     vfs_fat_ctx_t* fat_ctx = (vfs_fat_ctx_t*) ctx;
@@ -861,7 +946,9 @@ static void vfs_fat_seekdir(void* ctx, DIR* pdir, long offset)
         fat_dir->offset++;
     }
 }
+#endif
 
+#if !FF_FS_READONLY && FF_FS_MINIMIZE == 0
 static int vfs_fat_mkdir(void* ctx, const char* name, mode_t mode)
 {
     (void) mode;
@@ -892,7 +979,9 @@ static int vfs_fat_rmdir(void* ctx, const char* name)
     }
     return 0;
 }
+#endif
 
+#if FF_FS_MINIMIZE == 0
 static int vfs_fat_access(void* ctx, const char *path, int amode)
 {
     FILINFO info;
@@ -907,7 +996,7 @@ static int vfs_fat_access(void* ctx, const char *path, int amode)
     _lock_release(&fat_ctx->lock);
 
     if (res == FR_OK) {
-        if (((amode & W_OK) == W_OK) && ((info.fattrib & AM_RDO) == AM_RDO)) {
+        if (((amode & W_OK) == W_OK) && (FF_FS_READONLY || (info.fattrib & AM_RDO))) {
             ret = -1;
             errno = EACCES;
         }
@@ -920,7 +1009,9 @@ static int vfs_fat_access(void* ctx, const char *path, int amode)
 
     return ret;
 }
+#endif
 
+#if !FF_FS_READONLY && FF_FS_MINIMIZE == 0
 static int vfs_fat_truncate(void* ctx, const char *path, off_t length)
 {
     FRESULT res;
@@ -998,7 +1089,9 @@ out:
     free(file);
     return ret;
 }
+#endif
 
+#if !FF_FS_READONLY && FF_USE_CHMOD
 static int vfs_fat_utime(void *ctx, const char *path, const struct utimbuf *times)
 {
     FILINFO filinfo_time;
@@ -1050,3 +1143,4 @@ static int vfs_fat_utime(void *ctx, const char *path, const struct utimbuf *time
 
     return 0;
 }
+#endif

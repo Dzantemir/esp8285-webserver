@@ -39,6 +39,8 @@
 #include "smart_ap_common.h"
 
 #include <string.h>
+#include <stdlib.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <errno.h>
 
@@ -257,6 +259,10 @@ static bool is_path_safe(const char *path)
 
 static esp_err_t main_handler(httpd_req_t *req)
 {
+    // Bug #2.1 defensive: ctx is guaranteed non-NULL after sys_ctx_create()
+    // in app_main(), but add a guard for robustness.
+    CTX_CHECK_RET(ESP_FAIL);
+
     // ================================================================
     // 1. POST /beep → delegate to beep_handler
     //    Ignore beep_handler's return value — we ALWAYS close the socket
@@ -299,8 +305,8 @@ static esp_err_t main_handler(httpd_req_t *req)
     // ================================================================
     if (req->method != HTTP_GET)
     {
-        ESP_LOGI(TAG, "%s %s → 302 (body %d bytes, skip drain)",
-                 http_method_str(req->method), req->uri, req->content_len);
+        ESP_LOGI(TAG, "%s %s → 302 (body %u bytes, skip drain)",
+                 http_method_str(req->method), req->uri, (unsigned)req->content_len);
         return send_302_close(req);
     }
 
@@ -309,14 +315,23 @@ static esp_err_t main_handler(httpd_req_t *req)
     //    Returns ESP_FAIL to force socket closure.
     // ================================================================
     char filepath[CONFIG_SMART_AP_MAX_PATH_LEN];
+    // Bug #1.3 fix: track whether this request is a captive-portal page.
+    // If index.html is missing, we return 404 instead of 302 → / to avoid
+    // an infinite redirect loop (GET / → 302 / → GET / → 302 / → ...).
+    bool is_captive_page = false;
+    bool is_favicon = false;
+
+    const char *qmark = strchr(req->uri, '?');
+    size_t uri_path_len = qmark ? (size_t)(qmark - req->uri) : strlen(req->uri);
 
     static const char *captive_detect_uris[] = {
         "/generate_204", "/gen_204", "/hotspot-detect.html",
         "/library/test/success.html", "/success.txt", "/connecttest.txt",
         "/ncsi.txt", "/redirect", "/canonical.html", "/wpad.dat"};
-    for (int i = 0; i < sizeof(captive_detect_uris) / sizeof(captive_detect_uris[0]); i++)
+    for (uint32_t i = 0; i < sizeof(captive_detect_uris) / sizeof(captive_detect_uris[0]); i++)
     {
-        if (strcmp(req->uri, captive_detect_uris[i]) == 0)
+        if (strlen(captive_detect_uris[i]) == uri_path_len &&
+            strncmp(req->uri, captive_detect_uris[i], uri_path_len) == 0)
         {
             httpd_resp_set_hdr(req, "Connection", "close");
             httpd_resp_set_hdr(req, "Cache-Control", "no-cache, no-store, must-revalidate");
@@ -330,28 +345,37 @@ static esp_err_t main_handler(httpd_req_t *req)
     }
 
     // ================================================================
-    // 5. GET — captive portal pages → index.html
+    // 5. GET — captive portal pages → index.html, and /favicon.ico
     // ================================================================
-    static const char *captive_page_uris[] = {"/", "/?", "/portal", "/portal?"};
-    for (int i = 0; i < sizeof(captive_page_uris) / sizeof(captive_page_uris[0]); i++)
+    static const char *captive_page_uris[] = {"/", "/portal"};
+    for (uint32_t i = 0; i < sizeof(captive_page_uris) / sizeof(captive_page_uris[0]); i++)
     {
-        if (strcmp(req->uri, captive_page_uris[i]) == 0)
+        if (strlen(captive_page_uris[i]) == uri_path_len &&
+            strncmp(req->uri, captive_page_uris[i], uri_path_len) == 0)
         {
             snprintf(filepath, sizeof(filepath), "%s/index.html", storage_get_captive_path());
+            is_captive_page = true;
             goto serve_file;
         }
     }
 
-    // ================================================================
-    // 6. GET — regular file: URI as VFS path
-    // ================================================================
-    strlcpy(filepath, req->uri, sizeof(filepath));
-
-    // Strip query string BEFORE is_path_safe()
+    if (uri_path_len == 12 && strncmp(req->uri, "/favicon.ico", 12) == 0)
     {
-        char *qs = strchr(filepath, '?');
-        if (qs) *qs = '\0';
+        snprintf(filepath, sizeof(filepath), "%s/favicon.ico", storage_get_captive_path());
+        is_favicon = true;
+        goto serve_file;
     }
+
+    // ================================================================
+    // 6. GET — regular file: URI as VFS path (strip query string first)
+    // ================================================================
+    if (uri_path_len >= sizeof(filepath))
+    {
+        ESP_LOGW(TAG, "Path too long: %s", req->uri);
+        return send_302_close(req);
+    }
+    memcpy(filepath, req->uri, uri_path_len);
+    filepath[uri_path_len] = '\0';
 
     // SECURITY: validate filepath before opening
     if (!is_path_safe(filepath))
@@ -364,18 +388,37 @@ serve_file:;
 
     FILE *fd = fopen(filepath, "rb");
 
-    // --- Fallback in dual mode: if file not found on primary, try secondary ---
-    if (!fd)
+    // --- Fallback in dual mode: if file not found on one storage, try the other ---
+    if (!fd && storage_is_spiffs_mounted() && storage_is_sd_mounted())
     {
-        const char *secondary = storage_get_secondary_path();
-        if (secondary != NULL)
+        const char *alt_prefix = NULL;
+        size_t match_len = 0;
+        const size_t spiffs_len = strlen(SPIFFS_BASE_PATH);
+        const size_t sd_len = strlen(SD_BASE_PATH);
+
+        if (spiffs_len > 0 && strncmp(filepath, SPIFFS_BASE_PATH, spiffs_len) == 0 &&
+            (filepath[spiffs_len] == '/' || filepath[spiffs_len] == '\0'))
         {
-            const char *primary = storage_get_primary_path();
-            size_t primary_len = strlen(primary);
-            if (strncmp(filepath, primary, primary_len) == 0)
+            alt_prefix = SD_BASE_PATH;
+            match_len = spiffs_len;
+        }
+        else if (sd_len > 0 && strncmp(filepath, SD_BASE_PATH, sd_len) == 0 &&
+                 (filepath[sd_len] == '/' || filepath[sd_len] == '\0'))
+        {
+            alt_prefix = SPIFFS_BASE_PATH;
+            match_len = sd_len;
+        }
+
+        if (alt_prefix != NULL)
+        {
+            const char *rel = filepath + match_len;
+            size_t alt_prefix_len = strlen(alt_prefix);
+            size_t rel_len = strlen(rel);
+            if (alt_prefix_len + rel_len < sizeof(filepath))
             {
                 char alt_path[CONFIG_SMART_AP_MAX_PATH_LEN];
-                snprintf(alt_path, sizeof(alt_path), "%s%s", secondary, filepath + primary_len);
+                memcpy(alt_path, alt_prefix, alt_prefix_len);
+                memcpy(alt_path + alt_prefix_len, rel, rel_len + 1);
                 if (is_path_safe(alt_path))
                 {
                     fd = fopen(alt_path, "rb");
@@ -388,25 +431,170 @@ serve_file:;
 
     if (!fd)
     {
+        // Bug #1.3 fix: if this was a captive-portal page request and
+        // index.html is missing (storage not mounted, file deleted, etc.),
+        // return 404 instead of 302 → /.
+        if (is_captive_page)
+        {
+            ESP_LOGE(TAG, "Captive portal index.html not found: %s", filepath);
+            httpd_resp_set_status(req, "404 Not Found");
+            httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
+            httpd_resp_set_hdr(req, "Connection", "close");
+            httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+            httpd_resp_send(req, "Captive portal index.html not found", HTTPD_RESP_USE_STRLEN);
+            return ESP_FAIL;  // Force socket closure
+        }
+        if (is_favicon)
+        {
+            httpd_resp_set_status(req, "404 Not Found");
+            httpd_resp_set_type(req, HTTPD_TYPE_TEXT);
+            httpd_resp_set_hdr(req, "Connection", "close");
+            httpd_resp_send(req, NULL, 0);
+            return ESP_FAIL;
+        }
         // File not found → redirect to / for captive portal
         // send_302_close returns ESP_FAIL → socket closed
         return send_302_close(req);
     }
 
+    // --- Determine file size ---
+    if (fseek(fd, 0, SEEK_END) != 0)
+    {
+        ESP_LOGE(TAG, "fseek SEEK_END failed for %s (errno %d)", filepath, errno);
+        fclose(fd);
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+    long file_size = ftell(fd);
+    if (file_size < 0)
+    {
+        ESP_LOGE(TAG, "ftell failed for %s (errno %d)", filepath, errno);
+        fclose(fd);
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    // --- Parse Range header (single range only, no multipart) ---
+    char range_hdr[64] = {0};
+    bool has_range = (file_size > 0 &&
+                      httpd_req_get_hdr_value_str(req, "Range", range_hdr, sizeof(range_hdr)) == ESP_OK &&
+                      range_hdr[0] != '\0' &&
+                      strchr(range_hdr, ',') == NULL &&
+                      strncmp(range_hdr, "bytes=", 6) == 0);
+
+    long range_start = -1, range_end = -1;
+    bool using_range = false;
+
+    if (has_range)
+    {
+        const char *p = range_hdr + 6;
+        if (*p >= '0' && *p <= '9')
+        {
+            bool overflow = false;
+            range_start = 0;
+            while (*p >= '0' && *p <= '9')
+            {
+                int digit = *p - '0';
+                if (range_start > (LONG_MAX - digit) / 10L)
+                {
+                    overflow = true;
+                    break;
+                }
+                range_start = range_start * 10L + digit;
+                p++;
+            }
+            if (!overflow && *p == '-')
+            {
+                p++;
+                if (*p >= '0' && *p <= '9')
+                {
+                    range_end = 0;
+                    while (*p >= '0' && *p <= '9')
+                    {
+                        int digit = *p - '0';
+                        if (range_end > (LONG_MAX - digit) / 10L)
+                        {
+                            overflow = true;
+                            break;
+                        }
+                        range_end = range_end * 10L + digit;
+                        p++;
+                    }
+                }
+                while (*p == ' ' || *p == '\t')
+                    p++;
+
+                // Validate and clamp range (reject trailing junk)
+                if (!overflow && *p == '\0' && range_start < file_size)
+                {
+                    if (range_end < 0 || range_end >= file_size)
+                        range_end = file_size - 1;
+                    if (range_start <= range_end)
+                        using_range = true;
+                }
+            }
+        }
+    }
+
+    long target_offset = using_range ? range_start : 0;
+    long bytes_to_send = using_range ? (range_end - range_start + 1) : file_size;
+    if (fseek(fd, target_offset, SEEK_SET) != 0)
+    {
+        ESP_LOGE(TAG, "fseek SEEK_SET(%ld) failed for %s (errno %d)", target_offset, filepath, errno);
+        fclose(fd);
+        httpd_resp_set_hdr(req, "Connection", "close");
+        httpd_resp_send_500(req);
+        return ESP_FAIL;
+    }
+
+    char *chunk = NULL;
+    if (bytes_to_send > 0)
+    {
+        chunk = malloc(CONFIG_SMART_AP_HTTPD_SCRATCH_BUFSIZE);
+        if (chunk == NULL)
+        {
+            ESP_LOGE(TAG, "OOM allocating %d-byte send buffer", CONFIG_SMART_AP_HTTPD_SCRATCH_BUFSIZE);
+            fclose(fd);
+            httpd_resp_set_hdr(req, "Connection", "close");
+            httpd_resp_send_500(req);
+            return ESP_FAIL;
+        }
+    }
+
     // ================================================================
-    // 7. Serve file
+    // 7. Serve file (with HTTP Range support — Bug #10.4)
     // ================================================================
     httpd_resp_set_type(req, get_mime_type(filepath));
     httpd_resp_set_hdr(req, "Connection", "close");
     httpd_resp_set_hdr(req, "Cache-Control", "public, max-age=3600");
+    httpd_resp_set_hdr(req, "Accept-Ranges", "bytes");
 
-    char chunk[CONFIG_SMART_AP_HTTPD_SCRATCH_BUFSIZE];
-    size_t chunksize;
+    if (using_range)
+    {
+        httpd_resp_set_status(req, "206 Partial Content");
+        char content_range[80];
+        snprintf(content_range, sizeof(content_range),
+                 "bytes %ld-%ld/%ld", range_start, range_end, file_size);
+        httpd_resp_set_hdr(req, "Content-Range", content_range);
+        ESP_LOGD(TAG, "Range: %s %ld-%ld/%ld", filepath, range_start, range_end, file_size);
+    }
+
     esp_err_t ret = ESP_OK;
     int chunk_count = 0;
 
-    while ((chunksize = fread(chunk, 1, CONFIG_SMART_AP_HTTPD_SCRATCH_BUFSIZE, fd)) > 0)
+    // Bug #10.4: unified send loop — sends either the full file or the
+    // requested byte range, depending on using_range above.
+    while (bytes_to_send > 0)
     {
+        size_t to_read = ((size_t)bytes_to_send < CONFIG_SMART_AP_HTTPD_SCRATCH_BUFSIZE)
+                             ? (size_t)bytes_to_send
+                             : CONFIG_SMART_AP_HTTPD_SCRATCH_BUFSIZE;
+        size_t chunksize = fread(chunk, 1, to_read, fd);
+        if (chunksize == 0)
+            break;
+
         EventBits_t bits = xEventGroupGetBits(ctx->events);
         if ((bits & EVT_SHUTDOWN_BIT) || !(bits & EVT_SERVERS_RUNNING_BIT))
         {
@@ -421,6 +609,7 @@ serve_file:;
             break;
         }
 
+        bytes_to_send -= (long)chunksize;
         if (++chunk_count % CONFIG_SMART_AP_HTTP_YIELD_EVERY_N_CHUNKS == 0)
             vTaskDelay(pdMS_TO_TICKS(CONFIG_SMART_AP_HTTP_YIELD_DELAY_MS));
     }
@@ -431,12 +620,14 @@ serve_file:;
         ret = ESP_FAIL;
     }
 
+    free(chunk);
     fclose(fd);
 
     if (ret == ESP_OK)
     {
         httpd_resp_send_chunk(req, NULL, 0);
-        ESP_LOGD(TAG, "WEB server send file: %s", filepath);
+        ESP_LOGD(TAG, "WEB server send file: %s (%s)",
+                 filepath, using_range ? "partial" : "full");
     }
     else
     {
@@ -444,10 +635,6 @@ serve_file:;
     }
 
     // ALWAYS return ESP_FAIL to force socket closure.
-    // Even for successful file sends, we set Connection: close,
-    // so there's no point keeping the socket open for keep-alive.
-    // On ESP8285 with 4-7 sockets, keeping sockets open risks
-    // exhaustion when the phone floods HEAD/POST requests.
     // Side effect: framework logs "uri handler execution failed"
     // for every request — this is cosmetic, not a real error.
     return ESP_FAIL;
@@ -510,8 +697,8 @@ static esp_err_t custom_404_handler(httpd_req_t *req, httpd_err_code_t err)
 /** 405 safety-net — should never fire with HTTP_ANY  */
 static esp_err_t custom_405_handler(httpd_req_t *req, httpd_err_code_t err)
 {
-    ESP_LOGW(TAG, "405 fallback (should not happen): %s %s (body %d bytes)",
-             http_method_str(req->method), req->uri, req->content_len);
+    ESP_LOGW(TAG, "405 fallback (should not happen): %s %s (body %u bytes)",
+             http_method_str(req->method), req->uri, (unsigned)req->content_len);
     // No drain needed — send_302_close returns ESP_FAIL → socket closed
     // → kernel discards unread body automatically
     return send_302_close(req);
@@ -523,15 +710,15 @@ static esp_err_t custom_405_handler(httpd_req_t *req, httpd_err_code_t err)
 // Single HTTP_ANY /* handler + error handlers for robustness.
 // ============================================================================
 
-void start_webserver(void)
+esp_err_t start_webserver(void)
 {
-    CTX_CHECK();
+    CTX_CHECK_RET(ESP_FAIL);
 
     xSemaphoreTake(ctx->state_mtx, portMAX_DELAY);
     if (ctx->web_server != NULL)
     {
         xSemaphoreGive(ctx->state_mtx);
-        return;
+        return ESP_OK;  // Already running — not an error
     }
     xSemaphoreGive(ctx->state_mtx);
 
@@ -555,18 +742,24 @@ void start_webserver(void)
     config.keep_alive_count = 3;
 
     // SO_LINGER: DISABLED.
-    // With linger_timeout=2, every close() blocked the server thread for up to
-    // 2 seconds. With many rapid connections from the phone, this caused the
-    // single-threaded server to stall: 7 sockets × 2 sec = 14 sec of blocking.
-    // Without SO_LINGER, close() returns immediately and the OS handles the
-    // FIN in the background — fast and safe.
     config.enable_so_linger = false;
+
+
+
+// ESP_LOGI(TAG, "HTTPD before start: heap=%u stack=%u sockets=%u",/////--------------------------временно
+//          (unsigned)esp_get_free_heap_size(),
+//          (unsigned)config.stack_size,
+//          (unsigned)config.max_open_sockets);
+
 
     esp_err_t err = httpd_start(&server, &config);
     if (err != ESP_OK)
     {
         ESP_LOGE(TAG, "httpd_start failed: 0x%x", err);
-        return;
+        // Bug #1.6 fix: return the error so the caller (orchestrator) knows
+        // the HTTP server is not running and can avoid setting
+        // EVT_SERVERS_RUNNING_BIT.
+        return err;
     }
 
     xSemaphoreTake(ctx->state_mtx, portMAX_DELAY);
@@ -575,7 +768,7 @@ void start_webserver(void)
         xSemaphoreGive(ctx->state_mtx);
         httpd_stop(server);
         ESP_LOGW(TAG, "start_webserver: race detected, stopping duplicate server");
-        return;
+        return ESP_OK;  // The other instance won the race — servers are up
     }
     ctx->web_server = server;
     xSemaphoreGive(ctx->state_mtx);
@@ -606,6 +799,9 @@ void start_webserver(void)
 
     ESP_LOGI(TAG, "Web server started (HTTP_ANY wildcard, all sockets force-close, no linger; SPIFFS=%d, SD=%d)",
              storage_is_spiffs_mounted(), storage_is_sd_mounted());
+    // Bug #1.6 fix: return success so the orchestrator knows the HTTP server
+    // is actually running.
+    return ESP_OK;
 }
 
 // ============================================================================
@@ -618,15 +814,31 @@ void stop_webserver(void)
 
     xSemaphoreTake(ctx->state_mtx, portMAX_DELAY);
     httpd_handle_t server = ctx->web_server;
-    ctx->web_server = NULL;
+    // Bug #1.5 fix: do NOT null ctx->web_server here. If httpd_stop() fails,
+    // the server may still be running, and we'd lose the handle — making it
+    // impossible to stop later and causing resource/socket leaks. Instead,
+    // snapshot the handle, stop the server, and only null the field on success.
     xSemaphoreGive(ctx->state_mtx);
 
-    if (server != NULL)
+    if (server == NULL)
+        return;
+
+    esp_err_t err = httpd_stop(server);
+
+    if (err == ESP_OK)
     {
-        esp_err_t err = httpd_stop(server);
-        if (err != ESP_OK)
-            ESP_LOGW(TAG, "httpd_stop failed: 0x%x", err);
-        else
-            ESP_LOGI(TAG, "Web server stopped");
+        xSemaphoreTake(ctx->state_mtx, portMAX_DELAY);
+        // Only clear if no one else started a new server in the meantime.
+        if (ctx->web_server == server)
+            ctx->web_server = NULL;
+        xSemaphoreGive(ctx->state_mtx);
+        ESP_LOGI(TAG, "Web server stopped");
+    }
+    else
+    {
+        // httpd_stop failed — leave ctx->web_server intact so a future
+        // stop_webserver() call can retry. This avoids orphaning a
+        // running server without a handle.
+        ESP_LOGW(TAG, "httpd_stop failed: 0x%x — handle retained for retry", err);
     }
 }

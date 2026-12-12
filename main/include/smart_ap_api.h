@@ -10,6 +10,12 @@
 #include <stdbool.h>
 #include "esp_err.h"
 #include "esp_event.h"
+// Bug #9.2 fix: this header declares beep_handler(httpd_req_t *) and
+// wifi_event_handler, but httpd_req_t requires esp_http_server.h. Previously
+// it only worked because smart_ap_common.h included smart_ap_types.h first,
+// which pulls in esp_http_server.h. Include it explicitly so this header
+// is self-contained.
+#include "esp_http_server.h"
 
 // --- buzzer.c ---
 void buzzer_off(void);
@@ -24,7 +30,10 @@ void start_dns_server(void);
 void stop_dns_server(void);
 
 // --- web_server.c ---
-void start_webserver(void);
+// Bug #1.6 fix: start_webserver now returns esp_err_t so the caller
+// (orchestrator) can detect a failed httpd_start and avoid setting
+// EVT_SERVERS_RUNNING_BIT when the HTTP server is not actually running.
+esp_err_t start_webserver(void);
 void stop_webserver(void);
 
 // --- orchestrator.c ---

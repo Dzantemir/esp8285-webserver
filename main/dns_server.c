@@ -92,25 +92,37 @@ void stop_dns_server(void)
         pdTRUE,
         pdSEC_TO_TICKS(CONFIG_SMART_AP_DNS_STOP_TIMEOUT_SEC));
 
-    if (!(dns_bits & EVT_DNS_STOPPED_BIT))
+   if (!(dns_bits & EVT_DNS_STOPPED_BIT))
     {
-        // Task hung — close socket before restart (defensive, restart would
-        // clean up anyway, but explicit close is better practice)
         if (sock != -1)
             close(sock);
-        ESP_LOGE(TAG, "FATAL: DNS task hung (%d sec timeout)! Network stack unresponsive, forcing restart.", CONFIG_SMART_AP_DNS_STOP_TIMEOUT_SEC);
+        // R2 FIX (defensive — esp_restart() ниже всё равно сбросит состояние):
+        xSemaphoreTake(ctx->state_mtx, portMAX_DELAY);
+        int late_sock = ctx->dns_socket;
+        ctx->dns_socket = -1;
+        xSemaphoreGive(ctx->state_mtx);
+        if (late_sock != -1 && late_sock != sock)
+        {
+            shutdown(late_sock, SHUT_RDWR);
+            close(late_sock);
+        }
+        ESP_LOGE(TAG, "FATAL: DNS task hung (%d sec timeout)! ...",
+                 CONFIG_SMART_AP_DNS_STOP_TIMEOUT_SEC);
         esp_restart();
     }
     else
     {
         // Task completed — it did NOT close the socket (see dns_cleanup).
-        // We are the single owner of close(). This prevents double-close
-        // and guarantees the fd is released even if the task crashed.
-        if (sock != -1)
-            close(sock);
+        // Also collect any socket created right before EVT_DNS_RUNNING_BIT was cleared.
         xSemaphoreTake(ctx->state_mtx, portMAX_DELAY);
+        int late_sock = ctx->dns_socket;
+        ctx->dns_socket = -1;
         ctx->dns_task = NULL;
         xSemaphoreGive(ctx->state_mtx);
+        if (sock != -1)
+            close(sock);
+        if (late_sock != -1 && late_sock != sock)
+            close(late_sock);
     }
 }
 
@@ -121,7 +133,12 @@ void stop_dns_server(void)
 void dns_server_task(void *pvParameters)
 {
     bool exited_by_error = false;
-    uint8_t rx_buffer[CONFIG_SMART_AP_DNS_RX_BUFFER_SIZE];
+    // Bug #1.4 fix: rx_buffer moved from stack to static. With a 1024-byte
+    // buffer plus sockaddr_in structs, LwIP call frames, and ESP_LOG
+    // formatting buffers, the 2048-byte (default) stack was dangerously
+    // tight. The DNS task is a singleton (only one instance exists at a
+    // time), so a static buffer is safe and frees ~1KB of stack.
+    static uint8_t rx_buffer[CONFIG_SMART_AP_DNS_RX_BUFFER_SIZE];
     int sock = -1;
 
     int dns_pkt_count = 0;
@@ -141,6 +158,13 @@ void dns_server_task(void *pvParameters)
     }
 
     xSemaphoreTake(ctx->state_mtx, portMAX_DELAY);
+    if (!(xEventGroupGetBits(ctx->events) & EVT_DNS_RUNNING_BIT))
+    {
+        xSemaphoreGive(ctx->state_mtx);
+        close(sock);
+        sock = -1;
+        goto dns_cleanup;
+    }
     ctx->dns_socket = sock;
     xSemaphoreGive(ctx->state_mtx);
 
@@ -336,7 +360,27 @@ void dns_server_task(void *pvParameters)
                 xSemaphoreGive(ctx->state_mtx);
 
                 if (ip == 0)
+                {
+                    /* AP IP not yet known (e.g. before WIFI_EVENT_AP_START has
+                     * run, or set_ip_info failed). Answer SERVFAIL instead of
+                     * silently dropping — clients get a clear failure rather
+                     * than a DNS timeout, which improves captive-portal UX. */
+                    rx_buffer[2] = (rx_buffer[2] & 0x01) | 0x80; /* QR=1, AA=0, OPCODE=0 */
+                    rx_buffer[3] = 0x02;                         /* RCODE=SERVFAIL */
+                    rx_buffer[4] = 0;
+                    rx_buffer[5] = 1;                            /* QDCOUNT=1 */
+                    rx_buffer[6] = 0;
+                    rx_buffer[7] = 0;
+                    rx_buffer[8] = 0;
+                    rx_buffer[9] = 0;
+                    rx_buffer[10] = 0;
+                    rx_buffer[11] = 0;
+                    int resp_len = pos_question_class + 2;
+                    if (resp_len <= (int)sizeof(rx_buffer) && resp_len <= len)
+                        sendto(sock, rx_buffer, resp_len, 0,
+                               (struct sockaddr *)&client_addr, client_addr_len);
                     continue;
+                }
 
                 ESP_LOGD(TAG, "DNS: Answer A record (IPv4)");
 

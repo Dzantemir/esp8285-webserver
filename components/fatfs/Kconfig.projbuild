@@ -13,20 +13,24 @@ menu "FAT Filesystem support"
             f_unlink(), f_mkdir(), f_chmod(), f_rename(), f_truncate(),
             f_getfree() and optional writing functions as well.
             Enable this option to reduce code size when write access is not needed.
+            The VFS rejects write-mode opens and does not register write operations.
+            Mount an existing FAT volume; automatic formatting is unavailable.
 
     choice FATFS_MINIMIZE
         prompt "Minimization level"
         default FATFS_MINIMIZE_0
         help
             Select minimization level to remove some basic API functions
-            and reduce code size (FF_FS_MINIMIZE).
+            and reduce code size (FF_FS_MINIMIZE). Affected VFS operations
+            are also disabled. Keep level 0 for full filesystem functionality.
 
             0: Basic functions are fully enabled.
             1: f_stat(), f_getfree(), f_unlink(), f_mkdir(), f_truncate()
                and f_rename() are removed.
             2: f_opendir(), f_readdir() and f_closedir() are removed in
                addition to 1.
-            3: f_lseek() function is removed in addition to 2.
+            3: f_lseek() function is removed in addition to 2. VFS seek,
+               positioned I/O and O_APPEND are then unavailable.
 
         config FATFS_MINIMIZE_0
             bool "0: Full function set"
@@ -41,6 +45,7 @@ menu "FAT Filesystem support"
     config FATFS_USE_FIND
         bool "Enable filtered directory read functions (f_findfirst, f_findnext)"
         default n
+        depends on !FATFS_MINIMIZE_2 && !FATFS_MINIMIZE_3
         help
             Enable filtered directory read functions, f_findfirst() and
             f_findnext() (FF_USE_FIND = 1). Useful for pattern-based
@@ -49,6 +54,7 @@ menu "FAT Filesystem support"
     config FATFS_USE_MKFS
         bool "Enable f_mkfs() (format filesystem)"
         default y
+        depends on !FATFS_FS_READONLY
         help
             Enable f_mkfs() function to create a FAT volume on the
             logical drive (FF_USE_MKFS = 1). Disable this if you never
@@ -57,6 +63,7 @@ menu "FAT Filesystem support"
     config FATFS_USE_FASTSEEK
         bool "Enable fast seek feature"
         default n
+        depends on !FATFS_MINIMIZE_3
         help
             Enable fast seek feature (FF_USE_FASTSEEK = 1). This enables
             f_lseek() to use a cluster link map table (CLMT) for faster
@@ -66,6 +73,7 @@ menu "FAT Filesystem support"
     config FATFS_USE_EXPAND
         bool "Enable f_expand() (pre-allocate contiguous clusters)"
         default n
+        depends on !FATFS_FS_READONLY
         help
             Enable f_expand() function (FF_USE_EXPAND = 1). This function
             allocates a contiguous data area to the file. Useful for
@@ -495,6 +503,7 @@ menu "FAT Filesystem support"
     config FATFS_FS_LOCK
         int "Number of simultaneously open files protected by lock function"
         default 0
+        depends on !FATFS_FS_READONLY
         range 0 65535
         help
             This option sets the FATFS configuration value FF_FS_LOCK.

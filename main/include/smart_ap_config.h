@@ -62,6 +62,12 @@ _Static_assert(sizeof(CONFIG_SMART_AP_WIFI_PASSWORD) - 1 <= 63,
 #define ESP_WIFI_SSID CONFIG_SMART_AP_WIFI_SSID
 #define ESP_WIFI_SSID_HIDDEN CONFIG_SMART_AP_WIFI_SSID_HIDDEN
 
+// Bug #7.1 fix: compile-time SSID length check (1-32 bytes, per IEEE 802.11)
+_Static_assert(sizeof(CONFIG_SMART_AP_WIFI_SSID) - 1 >= 1,
+    "SSID must be at least 1 character");
+_Static_assert(sizeof(CONFIG_SMART_AP_WIFI_SSID) - 1 <= 32,
+    "SSID must be at most 32 characters");
+
 #ifndef CONFIG_SMART_AP_MAX_CONNECTIONS
 #define CONFIG_SMART_AP_MAX_CONNECTIONS 4
 #endif
@@ -135,7 +141,10 @@ _Static_assert(sizeof(CONFIG_SMART_AP_WIFI_PASSWORD) - 1 <= 63,
 #endif
 
 #ifndef CONFIG_SMART_AP_DNS_TASK_STACK_SIZE
-#define CONFIG_SMART_AP_DNS_TASK_STACK_SIZE 2048
+// Bug #1.4 fix: default raised from 2048 to 4096. The DNS task allocates
+// a 1024-byte rx_buffer on the stack plus sockaddr_in structs, LwIP call
+// frames, and ESP_LOG formatting buffers. 2048 was dangerously tight.
+#define CONFIG_SMART_AP_DNS_TASK_STACK_SIZE 4096
 #endif
 
 #ifndef CONFIG_SMART_AP_DNS_TASK_PRIORITY
@@ -260,20 +269,25 @@ _Static_assert(sizeof(CONFIG_SMART_AP_WIFI_PASSWORD) - 1 <= 63,
 #endif
 
 // --- Reset Timer ---
-#ifndef CONFIG_SMART_AP_RESET_TIME_DAY_MIN
-#define CONFIG_SMART_AP_RESET_TIME_DAY_MIN 1
+// Bug #5.1 fix: renamed from RESET_TIME_DAY_* to RESET_INTERVAL_*_DAYS to
+// reflect actual semantics — the reset fires after a random UPTIME interval
+// (measured via esp_timer_get_time), NOT on a calendar day-of-month.
+// There is no RTC/NTP on this device, so calendar-based scheduling is
+// impossible. The interval is expressed in days of continuous uptime.
+#ifndef CONFIG_SMART_AP_RESET_INTERVAL_MIN_DAYS
+#define CONFIG_SMART_AP_RESET_INTERVAL_MIN_DAYS 1
 #endif
 
-#ifndef CONFIG_SMART_AP_RESET_TIME_DAY_MAX
-#define CONFIG_SMART_AP_RESET_TIME_DAY_MAX 31
+#ifndef CONFIG_SMART_AP_RESET_INTERVAL_MAX_DAYS
+#define CONFIG_SMART_AP_RESET_INTERVAL_MAX_DAYS 31
 #endif
 
 // Bug #15 fix: compile-time guard — MIN must be <= MAX.
 // MIN == MAX is intentionally allowed: the runtime code in
 // power_mgmt.c (reset_timer_task) detects this and uses the exact
 // value without randomization. Only MIN > MAX is a config error.
-#if CONFIG_SMART_AP_RESET_TIME_DAY_MIN > CONFIG_SMART_AP_RESET_TIME_DAY_MAX
-#error "RESET_TIME_DAY_MIN must be <= RESET_TIME_DAY_MAX"
+#if CONFIG_SMART_AP_RESET_INTERVAL_MIN_DAYS > CONFIG_SMART_AP_RESET_INTERVAL_MAX_DAYS
+#error "RESET_INTERVAL_MIN_DAYS must be <= RESET_INTERVAL_MAX_DAYS"
 #endif
 
 // --- Battery & Power ---
@@ -309,6 +323,17 @@ _Static_assert(sizeof(CONFIG_SMART_AP_WIFI_PASSWORD) - 1 <= 63,
 
 #ifndef CONFIG_SMART_AP_ADC_SAMPLE_DELAY_MS
 #define CONFIG_SMART_AP_ADC_SAMPLE_DELAY_MS 50
+#endif
+
+// Bug #7.2 fix: compile-time guard — battery threshold ordering must be sane.
+// BAD (erroneous reading) < CRITICAL (deep sleep) < START (minimum for boot).
+// Without this, a misconfiguration could cause immediate deep sleep or
+// ignore a critical battery level.
+#if CONFIG_SMART_AP_BATT_BAD_MV >= CONFIG_SMART_AP_BATT_CRITICAL_MV
+#error "CONFIG_SMART_AP_BATT_BAD_MV must be < CONFIG_SMART_AP_BATT_CRITICAL_MV"
+#endif
+#if CONFIG_SMART_AP_BATT_CRITICAL_MV >= CONFIG_SMART_AP_BATT_START_MV
+#error "CONFIG_SMART_AP_BATT_CRITICAL_MV must be < CONFIG_SMART_AP_BATT_START_MV"
 #endif
 
 #else
@@ -403,8 +428,36 @@ _Static_assert(sizeof(CONFIG_SMART_AP_WIFI_PASSWORD) - 1 <= 63,
 #endif
 
 #else
-// Buzzer disabled in menuconfig — compilation stubs
+// Buzzer disabled in menuconfig — compilation stubs.
+// Bug #1.1 fix: BEEP_TOTAL_SEC must still be defined so that buzzer.c
+// (which uses it unconditionally in ESP_LOGI and the beep loop) compiles.
+// With value 0, beep_task runs as a no-op stub: the beep loop body is
+// skipped (end_us == now), buzzer_on/off are no-op stubs, and the
+// semaphore is given back immediately — so /beep stays responsive.
+#ifndef CONFIG_SMART_AP_BEEP_TOTAL_SEC
+#define CONFIG_SMART_AP_BEEP_TOTAL_SEC 0
+#endif
 #endif // CONFIG_SMART_AP_BUZZER_ENABLED
+
+// Bug #7.3 fix: GPIO 6-11 are connected to the SPI flash on ESP8266/ESP8285
+// modules and MUST NOT be used for the buzzer. Using them corrupts flash
+// access and bricks the device. Compile-time hard error.
+// GPIO 0/2/15 are boot-strapping pins — allowed but use with caution
+// (wrong level during boot prevents flashing). Warning is in Kconfig help.
+#ifdef CONFIG_SMART_AP_BUZZER_ENABLED
+#if CONFIG_SMART_AP_BUZZER_GPIO >= 6 && CONFIG_SMART_AP_BUZZER_GPIO <= 11
+#error "CONFIG_SMART_AP_BUZZER_GPIO 6-11 are SPI flash pins and cannot be used"
+#endif
+#endif
+
+// Bug #5.2 fix: compile-time guard — beep duration must fit within the
+// shutdown grace period. Although beep_task checks EVT_SHUTDOWN_BIT every
+// ~500ms and exits promptly, this guard prevents misconfigurations where
+// a very long beep could overlap a short grace window. With buzzer
+// disabled, BEEP_TOTAL_SEC == 0 so the check is always satisfied.
+#if CONFIG_SMART_AP_BEEP_TOTAL_SEC > CONFIG_SMART_AP_SHUTDOWN_GRACE_SEC
+#error "CONFIG_SMART_AP_BEEP_TOTAL_SEC must be <= CONFIG_SMART_AP_SHUTDOWN_GRACE_SEC"
+#endif
 
 // ============================================================================
 // DERIVED CONSTANTS (computed from multiple config values — NOT simple aliases)

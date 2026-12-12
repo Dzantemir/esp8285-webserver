@@ -32,8 +32,6 @@ esp_err_t esp_vfs_fat_spiflash_mount(const char* base_path,
     wl_handle_t* wl_handle)
 {
     esp_err_t result = ESP_OK;
-    const size_t workbuf_size = 4096;
-    void *workbuf = NULL;
 
     esp_partition_subtype_t subtype = partition_label ?
             ESP_PARTITION_SUBTYPE_ANY : ESP_PARTITION_SUBTYPE_DATA_FAT;
@@ -80,12 +78,14 @@ esp_err_t esp_vfs_fat_spiflash_mount(const char* base_path,
     FRESULT fresult = f_mount(fs, drv, 1);
     if (fresult != FR_OK) {
         ESP_LOGW(TAG, "f_mount failed (%d)", fresult);
+#if !FF_FS_READONLY && FF_USE_MKFS
         if (!((fresult == FR_NO_FILESYSTEM || fresult == FR_INT_ERR)
               && mount_config->format_if_mount_failed)) {
             result = ESP_FAIL;
             goto fail;
         }
-        workbuf = ff_memalloc(workbuf_size);
+        const size_t workbuf_size = 4096;
+        void *workbuf = ff_memalloc(workbuf_size);
         if (workbuf == NULL) {
             result = ESP_ERR_NO_MEM;
             goto fail;
@@ -95,13 +95,12 @@ esp_err_t esp_vfs_fat_spiflash_mount(const char* base_path,
                 mount_config->allocation_unit_size);
         ESP_LOGI(TAG, "Formatting FATFS partition, allocation unit size=%u", (unsigned)alloc_unit_size);
         fresult = f_mkfs(drv, &(MKFS_PARM){.fmt = FM_ANY | FM_SFD, .au_size = alloc_unit_size}, workbuf, workbuf_size);
+        free(workbuf);
         if (fresult != FR_OK) {
             result = ESP_FAIL;
             ESP_LOGE(TAG, "f_mkfs failed (%d)", fresult);
             goto fail;
         }
-        free(workbuf);
-        workbuf = NULL;
         ESP_LOGI(TAG, "Mounting again");
         fresult = f_mount(fs, drv, 0);
         if (fresult != FR_OK) {
@@ -109,12 +108,22 @@ esp_err_t esp_vfs_fat_spiflash_mount(const char* base_path,
             ESP_LOGE(TAG, "f_mount failed after formatting (%d)", fresult);
             goto fail;
         }
+#else
+        if (mount_config->format_if_mount_failed &&
+                (fresult == FR_NO_FILESYSTEM || fresult == FR_INT_ERR)) {
+            ESP_LOGE(TAG, "Cannot format: FatFs formatting is disabled");
+            result = ESP_ERR_NOT_SUPPORTED;
+        } else {
+            result = ESP_FAIL;
+        }
+        goto fail;
+#endif
     }
     return ESP_OK;
 
 fail:
-    free(workbuf);
     if (vfs_registered) {
+        f_mount(NULL, drv, 0);
         esp_vfs_fat_unregister_path(base_path);
     }
     if (diskio_registered) {

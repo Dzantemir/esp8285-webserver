@@ -235,18 +235,19 @@ void reset_timer_task(void *pvParameters)
 
     // Bug #15 fix: explicit handling when MIN == MAX (modulo 1 = always 0)
     uint32_t random_days;
-    if (CONFIG_SMART_AP_RESET_TIME_DAY_MIN >= CONFIG_SMART_AP_RESET_TIME_DAY_MAX)
+    if (CONFIG_SMART_AP_RESET_INTERVAL_MIN_DAYS >= CONFIG_SMART_AP_RESET_INTERVAL_MAX_DAYS)
     {
         // MIN >= MAX: use the exact value, no randomization range
-        random_days = CONFIG_SMART_AP_RESET_TIME_DAY_MIN;
+        random_days = CONFIG_SMART_AP_RESET_INTERVAL_MIN_DAYS;
     }
     else
     {
-        random_days = CONFIG_SMART_AP_RESET_TIME_DAY_MIN + (esp_random() % (CONFIG_SMART_AP_RESET_TIME_DAY_MAX - CONFIG_SMART_AP_RESET_TIME_DAY_MIN + 1));
+        random_days = CONFIG_SMART_AP_RESET_INTERVAL_MIN_DAYS + (esp_random() % (CONFIG_SMART_AP_RESET_INTERVAL_MAX_DAYS - CONFIG_SMART_AP_RESET_INTERVAL_MIN_DAYS + 1));
     }
-    uint32_t target_mins_rtc = random_days * 24 * 60;
+    uint32_t target_mins_uptime = random_days * 24 * 60;
 
-    ESP_LOGI(TAG, "Scheduled hard reset in %u mins", target_mins_rtc);
+    ESP_LOGI(TAG, "Scheduled hard reset after %u mins uptime (%u days)",
+             target_mins_uptime, random_days);
 
     while (1)
     {
@@ -267,7 +268,7 @@ void reset_timer_task(void *pvParameters)
 
         uint32_t uptime_mins = (uint32_t)(esp_timer_get_time() / 60000000ULL);
 
-        if (uptime_mins >= target_mins_rtc)
+        if (uptime_mins >= target_mins_uptime)
         {
             ESP_LOGI(TAG, "Scheduled reset time reached. Initiating graceful shutdown...");
 

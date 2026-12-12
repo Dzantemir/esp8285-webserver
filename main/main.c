@@ -5,6 +5,7 @@
 
 #include "smart_ap_common.h"
 
+#include <stdlib.h>
 #include <string.h>
 #include <stdbool.h>
 
@@ -125,7 +126,20 @@ void app_main(void)
     ESP_ERROR_CHECK(ret);
 
     ESP_LOGI(TAG, "Initializing storage");
-    ESP_ERROR_CHECK(storage_init());
+    // Bug #6.1 fix: don't ESP_ERROR_CHECK storage_init(). In single-storage
+    // mode (SPIFFS-only or SD-only), a mount failure (corrupt FS, missing SD
+    // card) used to abort() and reboot the device in a bootloop. Instead,
+    // log the error and continue — the web server will still start and serve
+    // 404 responses (with fix 1.3, the captive page returns 404 instead of
+    // a redirect loop). This lets the user reflash/format storage instead
+    // of being locked out.
+    esp_err_t storage_ret = storage_init();
+    if (storage_ret != ESP_OK)
+    {
+        ESP_LOGE(TAG, "storage_init failed: %s — continuing without storage "
+                      "(web server will return 404 for all files)",
+                 esp_err_to_name(storage_ret));
+    }
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());

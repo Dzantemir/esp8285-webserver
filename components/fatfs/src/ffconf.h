@@ -14,17 +14,11 @@
 #ifndef CONFIG_FATFS_USE_FIND
 #define CONFIG_FATFS_USE_FIND 0
 #endif
-#ifndef CONFIG_FATFS_USE_MKFS
-#define CONFIG_FATFS_USE_MKFS 1
-#endif
 #ifndef CONFIG_FATFS_USE_FASTSEEK
 #define CONFIG_FATFS_USE_FASTSEEK 0
 #endif
 #ifndef CONFIG_FATFS_USE_EXPAND
 #define CONFIG_FATFS_USE_EXPAND 0
-#endif
-#ifndef CONFIG_FATFS_USE_CHMOD
-#define CONFIG_FATFS_USE_CHMOD 1
 #endif
 #ifndef CONFIG_FATFS_USE_LABEL
 #define CONFIG_FATFS_USE_LABEL 0
@@ -95,8 +89,9 @@
 #ifndef CONFIG_FATFS_TIMEOUT_MS
 #define CONFIG_FATFS_TIMEOUT_MS 10000
 #endif
+/* Kconfig leaves a disabled bool undefined in sdkconfig.h. */
 #ifndef CONFIG_FATFS_PER_FILE_CACHE
-#define CONFIG_FATFS_PER_FILE_CACHE 1
+#define CONFIG_FATFS_PER_FILE_CACHE 0
 #endif
 
 /*---------------------------------------------------------------------------/
@@ -139,7 +134,11 @@
 /  f_findnext(). (0:Disable, 1:Enable 2:Enable with matching altname[] too) */
 
 
-#define FF_USE_MKFS             CONFIG_FATFS_USE_MKFS
+#if !FF_FS_READONLY && defined(CONFIG_FATFS_USE_MKFS) && CONFIG_FATFS_USE_MKFS
+#define FF_USE_MKFS 1
+#else
+#define FF_USE_MKFS 0
+#endif
 /* This option switches f_mkfs(). (0:Disable or 1:Enable) */
 
 
@@ -151,7 +150,11 @@
 /* This option switches f_expand(). (0:Disable or 1:Enable) */
 
 
-#define FF_USE_CHMOD            CONFIG_FATFS_USE_CHMOD
+#if !FF_FS_READONLY && defined(CONFIG_FATFS_USE_CHMOD) && CONFIG_FATFS_USE_CHMOD
+#define FF_USE_CHMOD 1
+#else
+#define FF_USE_CHMOD 0
+#endif
 /* This option switches attribute control API functions, f_chmod() and f_utime().
 /  (0:Disable or 1:Enable) Also FF_FS_READONLY needs to be 0 to enable this option. */
 
@@ -440,7 +443,11 @@
 */
 
 
+#if FF_FS_READONLY
+#define FF_FS_LOCK              0
+#else
 #define FF_FS_LOCK              CONFIG_FATFS_FS_LOCK
+#endif
 /* The option FF_FS_LOCK switches file lock function to control duplicated file open
 /  and illegal operation to open objects. This option must be 0 when FF_FS_READONLY
 /  is 1.

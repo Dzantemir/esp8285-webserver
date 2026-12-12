@@ -5,11 +5,13 @@
 #include "driver/spi.h"
 #include "esp8266/spi_struct.h"
 #include "driver/gpio.h"
+#include "rom/ets_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
+#include "esp_vfs.h"
 
 /* Таймаут < 1 тика → 1 тик (избегаем 0). default HZ=100 → 10 ms. */
 #define MS_TO_TICKS_SAFE(ms) \
@@ -101,12 +103,21 @@ static volatile DSTATUS Stat = STA_NOINIT;
 static BYTE CardType;
 static gpio_num_t cs_pin = GPIO_NUM_MAX;
 
-/* Bug #10 fix: track VFS mount state to reject duplicate mount() calls.
- * Without this, calling esp_vfs_fat_sd_spi_mount() twice (e.g. after a
- * failed unmount) would leak the previous FATFS/VFS context, double-register
- * the diskio, and eventually exhaust heap or VFS path slots. */
 static bool s_disk_registered = false;
-static bool s_vfs_mounted = false;
+
+/* Serialize lifecycle calls in the application's storage owner. File users
+ * must be stopped and files closed before unmount. Track cleanup progress
+ * separately from disk registration so a failed teardown can be retried. */
+typedef enum {
+    SD_MOUNT_NONE,
+    SD_MOUNT_BUS,
+    SD_MOUNT_DISK,
+    SD_MOUNT_VFS,
+    SD_MOUNT_FAT,
+} sd_mount_stage_t;
+static sd_mount_stage_t s_mount_stage;
+static bool s_mount_owns_bus;
+static char s_mount_path[ESP_VFS_PATH_MAX];
 
 /* Static CMD42 payload — без heap fragment на ESP8266 */
 static uint8_t s_cmd42_block[512];
@@ -148,40 +159,94 @@ static uint16_t crc16(const uint8_t *data, uint16_t len)
 /* --- SPI low level --- */
 
 /* HSPI: bits.mosi=8 → младшие 8 бит mosi_data, БЕЗ сдвига << 24 */
-/* Bug #9 fix: spi_rw_byte now returns a bool status (true = SPI transaction
- * succeeded). The old version returned 0xFF on spi_trans() failure, which is
- * bit-for-bit identical to the bus idle pattern - wait_ready() then treated
- * SPI errors as "card is ready" and proceeded to read garbage, masking real
- * hardware failures (loose wires, dead card, bus contention).
- *
- * Callers that need the received byte pass a non-NULL `in` and must check the
- * return value. Callers that only clock out a byte pass NULL for `in`.
- *
- * On SPI failure: returns false and (if in != NULL) writes 0xFF to *in, so
- * non-critical paths that ignore the return value still see a benign idle
- * pattern - but critical paths (wait_ready) can now distinguish the two. */
+/* Direct HSPI1 polling backend. The disk mutex owns the bus whenever
+ * this is called. Match the ESP8266 Arduino full-duplex W0 path. */
+static bool hspi_wait_idle(void)
+{
+    for (unsigned i = 0; i < 1000; ++i) {
+        if (!SPI1.cmd.usr) {
+            return true;
+        }
+        ets_delay_us(1);
+    }
+    return false;
+}
+
+enum {
+    HSPI_FIFO_WORDS = 16,
+    HSPI_FIFO_BYTES = 64,
+    SD_READ_SECTOR_BYTES = 512,
+};
+
+/* Protected by the existing SD bus ownership. Remains true on a FIFO
+ * timeout so the next byte transfer can restore lengths once HSPI is idle. */
+static bool s_hspi_fifo_length;
+
+static void hspi_set_data_bitlen(uint16_t bits_minus_one)
+{
+    SPI1.user1.usr_mosi_bitlen = bits_minus_one;
+    SPI1.user1.usr_miso_bitlen = bits_minus_one;
+}
+
 static bool spi_rw_byte(uint8_t out, uint8_t *in)
 {
-    spi_trans_t trans;
-    memset(&trans, 0, sizeof(trans));
-    trans.bits.mosi = 8;
-    trans.bits.miso = 8;
-
-    uint32_t mosi_data = (uint32_t)out;
-    uint32_t miso_data = 0;
-
-    trans.mosi = &mosi_data;
-    trans.miso = &miso_data;
-
-    if (spi_trans(HSPI_HOST, &trans) != ESP_OK) {
-        if (in) {
-            *in = 0xFF;
+    if (hspi_wait_idle()) {
+        if (s_hspi_fifo_length) {
+            hspi_set_data_bitlen(7);
+            s_hspi_fifo_length = false;
         }
-        return false;
+        SPI1.data_buf[0] = out;
+        SPI1.cmd.usr = 1;
+        if (hspi_wait_idle()) {
+            if (in) {
+                *in = (uint8_t)(SPI1.data_buf[0] & 0xFFU);
+            }
+            return true;
+        }
     }
     if (in) {
-        *in = (uint8_t)(miso_data & 0xFF);
+        *in = 0xFF;
     }
+    static bool reported = false;
+    if (!reported) {
+        reported = true;
+        ESP_LOGE(TAG, "HSPI direct timeout waiting for SPI1.USR");
+    }
+    return false;
+}
+
+/* Read only the 512-byte payload, after the start token. Keep the
+ * Arduino-style full-duplex USER flags (no separate USR_MISO phase).
+ * The caller holds software CS low for the token, data and CRC. */
+static bool hspi_read_sector_fifo64(uint8_t *dst)
+{
+    if (!hspi_wait_idle()) {
+        ESP_LOGE(TAG, "HSPI FIFO64: bus busy before sector payload");
+        return false;
+    }
+    hspi_set_data_bitlen(HSPI_FIFO_BYTES * 8 - 1);
+    s_hspi_fifo_length = true;
+
+    for (unsigned chunk = 0; chunk < SD_READ_SECTOR_BYTES / HSPI_FIFO_BYTES; ++chunk) {
+        for (unsigned i = 0; i < HSPI_FIFO_WORDS; ++i) {
+            SPI1.data_buf[i] = UINT32_MAX;  /* Clock out 0xFF on MOSI. */
+        }
+        SPI1.cmd.usr = 1;
+        if (!hspi_wait_idle()) {
+            ESP_LOGE(TAG, "HSPI FIFO64: timeout on sector chunk %u", chunk + 1);
+            return false;  /* Do not touch a still-active controller. */
+        }
+        for (unsigned i = 0; i < HSPI_FIFO_WORDS; ++i) {
+            uint32_t word = SPI1.data_buf[i];
+            /* ESP8266 stores the first byte in the least significant bits.
+             * memcpy also supports an unaligned FatFs destination. */
+            memcpy(dst, &word, sizeof(word));
+            dst += sizeof(word);
+        }
+    }
+
+    hspi_set_data_bitlen(7);
+    s_hspi_fifo_length = false;
     return true;
 }
 
@@ -233,13 +298,13 @@ static void spi_set_speed(bool high_speed)
 #endif
         spi_set_clk_div(HSPI_HOST, &div);
     } else {
-        /* ~400 кГц: 80 MHz / ((9+1)*(19+1)) = 400 kHz */
+        /* TLSR comparison: 80 MHz / ((9+1)*(31+1)) = 250 kHz. */
         CLEAR_PERI_REG_MASK(PERIPHS_IO_MUX_CONF_U, SPI1_CLK_EQU_SYS_CLK);
         SPI1.clock.clk_equ_sysclk = 0;
         SPI1.clock.clkdiv_pre = 9;
-        SPI1.clock.clkcnt_n = 19;
-        SPI1.clock.clkcnt_h = 9;
-        SPI1.clock.clkcnt_l = 19;
+        SPI1.clock.clkcnt_n = 31;
+        SPI1.clock.clkcnt_h = 15;
+        SPI1.clock.clkcnt_l = 31;
     }
 }
 
@@ -293,7 +358,9 @@ static int rcvr_datablock(BYTE *buff, UINT btr)
     TickType_t timeout = MS_TO_TICKS_SAFE(SD_READ_TOKEN_TIMEOUT_MS);
 
     do {
-        token = spi_recv();
+        if (!spi_rw_byte(0xFF, &token)) {
+            return 0;
+        }
         if (token == 0xFF && (xTaskGetTickCount() - t0) >= 1) {
             vTaskDelay(1);
         }
@@ -314,22 +381,29 @@ static int rcvr_datablock(BYTE *buff, UINT btr)
         return 0;
     }
 
-    for (UINT i = 0; i < btr; i++) {
-        buff[i] = spi_recv();
-    }
-
-#ifdef SD_DATA_CRC16_CALC_ON
-    {
-        uint16_t crc_rcvd = (uint16_t)(((uint16_t)spi_recv() << 8) | spi_recv());
-        uint16_t crc_calc = crc16(buff, btr);
-        if (crc_rcvd != crc_calc) {
-            ESP_LOGE(TAG, "Read CRC16 mismatch! Calc: %04X, Rcvd: %04X", crc_calc, crc_rcvd);
+    if (btr == SD_READ_SECTOR_BYTES) {
+        if (!hspi_read_sector_fifo64(buff)) {
             return 0;
         }
+    } else {
+        for (UINT i = 0; i < btr; i++) {
+            if (!spi_rw_byte(0xFF, &buff[i])) {
+                return 0;
+            }
+        }
     }
-#else
-    spi_recv();
-    spi_recv();
+
+    uint8_t crc_hi, crc_lo;
+    if (!spi_rw_byte(0xFF, &crc_hi) || !spi_rw_byte(0xFF, &crc_lo)) {
+        return 0;
+    }
+#ifdef SD_DATA_CRC16_CALC_ON
+    uint16_t crc_rcvd = (uint16_t)(((uint16_t)crc_hi << 8) | crc_lo);
+    uint16_t crc_calc = crc16(buff, btr);
+    if (crc_rcvd != crc_calc) {
+        ESP_LOGE(TAG, "Read CRC16 mismatch! Calc: %04X, Rcvd: %04X", crc_calc, crc_rcvd);
+        return 0;
+    }
 #endif
 
     return 1;
@@ -369,10 +443,26 @@ static int xmit_datablock(const BYTE *buff, BYTE token)
     return 1;
 }
 
+static void send_cmd_frame(BYTE cmd, DWORD arg)
+{
+    uint8_t frame[5];
+    frame[0] = (uint8_t)(0x40 | cmd);
+    frame[1] = (BYTE)(arg >> 24);
+    frame[2] = (BYTE)(arg >> 16);
+    frame[3] = (BYTE)(arg >> 8);
+    frame[4] = (BYTE)arg;
+
+    uint8_t crc = crc7(frame, 5);
+
+    for (int i = 0; i < 5; i++) {
+        spi_send(frame[i]);
+    }
+    spi_send(crc);
+}
+
 static BYTE send_cmd(BYTE cmd, DWORD arg)
 {
     BYTE n, res;
-    uint8_t frame[5];
 
     if (cmd & 0x80) {
         cmd &= 0x7F;
@@ -389,18 +479,7 @@ static BYTE send_cmd(BYTE cmd, DWORD arg)
         }
     }
 
-    frame[0] = (uint8_t)(0x40 | cmd);
-    frame[1] = (BYTE)(arg >> 24);
-    frame[2] = (BYTE)(arg >> 16);
-    frame[3] = (BYTE)(arg >> 8);
-    frame[4] = (BYTE)arg;
-
-    uint8_t crc = crc7(frame, 5);
-
-    for (int i = 0; i < 5; i++) {
-        spi_send(frame[i]);
-    }
-    spi_send(crc);
+    send_cmd_frame(cmd, arg);
 
     if (cmd == CMD12) {
         spi_recv();
@@ -415,6 +494,74 @@ static BYTE send_cmd(BYTE cmd, DWORD arg)
 }
 
 /* --- FatFs DiskIO --- */
+
+/* Initialization only: like TLSR, assert CS and send the frame immediately.
+ * Read R7/R3 with CS still low, then release CS and output one 0xFF byte.
+ * Keep the regular select_card/wait_ready path for data I/O. */
+static BYTE init_send_cmd(BYTE cmd, DWORD arg, BYTE *tail, BYTE tail_r1)
+{
+    cs_low();
+    send_cmd_frame(cmd, arg);
+
+    BYTE r1 = 0xFF;
+    for (unsigned i = 0; i < 10; ++i) {
+        r1 = spi_recv();
+        if ((r1 & 0x80) == 0) {
+            break;
+        }
+    }
+    if (tail && r1 == tail_r1) {
+        for (unsigned i = 0; i < 4; ++i) {
+            tail[i] = spi_recv();
+        }
+    }
+    deselect();
+    return r1;
+}
+
+static BYTE init_poll_cmd(BYTE cmd, DWORD arg, BYTE *prefix, bool *cmd_sent)
+{
+    *prefix = 0xFF;
+    *cmd_sent = true;
+    if (cmd == ACMD41) {
+        *prefix = init_send_cmd(CMD55, 0, NULL, 0);
+        if (*prefix > 1) {
+            *cmd_sent = false;
+            return *prefix;
+        }
+        cmd &= 0x7F;
+    }
+    return init_send_cmd(cmd, arg, NULL, 0);
+}
+
+static bool init_wait_ready(BYTE cmd, DWORD arg, TickType_t t0)
+{
+    const char *name = cmd == ACMD41 ? "ACMD41" : "CMD1";
+    BYTE reply, prefix;
+    bool cmd_sent;
+    unsigned tries = 0;
+    do {
+        reply = init_poll_cmd(cmd, arg, &prefix, &cmd_sent);
+        ++tries;
+        if (reply == 0) {
+            return true;
+        }
+        TickType_t elapsed = xTaskGetTickCount() - t0;
+        if (elapsed >= MS_TO_TICKS_SAFE(SD_INIT_TIMEOUT_MS)) {
+            if (!cmd_sent) {
+                ESP_LOGE(TAG, "INIT %s timeout after %u attempts: CMD55 R1=0x%02X, command not sent",
+                         name, tries, (unsigned)prefix);
+            } else {
+                ESP_LOGE(TAG, "INIT %s timeout after %u attempts: R1=0x%02X",
+                         name, tries, (unsigned)reply);
+            }
+            return false;
+        }
+        if (elapsed >= 1) {
+            vTaskDelay(1);
+        }
+    } while (true);
+}
 
 static DSTATUS ff_sd_spi_initialize(BYTE pdrv)
 {
@@ -439,100 +586,98 @@ static DSTATUS ff_sd_spi_initialize(BYTE pdrv)
     }
 
     spi_set_speed(false);
+    cs_high();
+    /* Give the card time to power up, then send 80 clocks with CS high. */
+    vTaskDelay(MS_TO_TICKS_SAFE(20));
+    for (n = 10; n; n--) {
+        spi_send(0xFF);
+    }
 
     ty = 0;
     {
-        BYTE cmd0_retry;
+        BYTE cmd0_retry, reply = 0xFF;
         for (cmd0_retry = SD_CMD0_RETRIES; cmd0_retry; cmd0_retry--) {
-            cs_high();
-            for (n = 10; n; n--) {
-                spi_recv();
-            }
+            /* TLSR sends the command immediately after asserting CS. */
             cs_low();
-            spi_recv();
-            if (send_cmd(CMD0, 0) == 1) {
+            reply = send_cmd(CMD0, 0);
+            if (reply == 0x01) {
                 break;
             }
             deselect();
             vTaskDelay(1);
         }
         if (cmd0_retry == 0) {
-            ESP_LOGE(TAG, "CMD0 failed after %d attempts", SD_CMD0_RETRIES);
+            ESP_LOGE(TAG, "CMD0 failed after %d attempts: last R1=0x%02X",
+                     SD_CMD0_RETRIES, (unsigned)reply);
             goto init_fail;
         }
     }
     deselect();
 
-    t0 = xTaskGetTickCount();
-
-    if (send_cmd(CMD8, 0x1AA) == 1) {
-        for (n = 0; n < 4; n++) {
-            ocr[n] = spi_recv();
+    BYTE cmd8_r1 = 0xFF;
+    for (unsigned attempt = 1; attempt <= 3; ++attempt) {
+        cmd8_r1 = init_send_cmd(CMD8, 0x1AA, ocr, 0x01);
+        if ((cmd8_r1 & 0x80) == 0) {
+            break;
         }
-        if (ocr[2] == 0x01 && ocr[3] == 0xAA) {
-            /* Bug #13 fix: enable CRC verification BEFORE issuing ACMD41,
-             * per SD spec section 7.2.2: "Host should enable CRC verification
-             * before issuing ACMD41." Previously CMD59 was sent after
-             * initialization completed, which is too late for the card to
-             * validate ACMD41/CMD58 CRCs during the init handshake. */
-#ifdef SD_DATA_CRC16_CALC_ON
-            if (send_cmd(CMD59, 1) == 0) {
-                ESP_LOGI(TAG, "CRC verification enabled on SD card (pre-ACMD41)");
-            }
-#endif
-            bool timed_out = false;
-            while (send_cmd(ACMD41, 1UL << 30)) {
-                if ((xTaskGetTickCount() - t0) >= MS_TO_TICKS_SAFE(SD_INIT_TIMEOUT_MS)) {
-                    timed_out = true;
-                    break;
-                }
-                if ((xTaskGetTickCount() - t0) >= 1) {
-                    vTaskDelay(1);
-                }
-            }
-            if (!timed_out && send_cmd(CMD58, 0) == 0) {
-                for (n = 0; n < 4; n++) {
-                    ocr[n] = spi_recv();
-                }
-                ty = (ocr[0] & 0x40) ? (CT_SD2 | CT_BLOCK) : CT_SD2;
-            }
-        }
-    } else {
-        t0 = xTaskGetTickCount();
-
-        /* Bug #13 fix: enable CRC before ACMD41/CMD1 init loop (SDv1/MMC
-         * branch). See the SDv2 branch above for the spec reference. */
-#ifdef SD_DATA_CRC16_CALC_ON
-        send_cmd(CMD59, 1);
-#endif
-
-        if (send_cmd(ACMD41, 0) <= 1) {
-            ty = CT_SD1;
-            cmd = ACMD41;
-        } else {
-            ty = CT_MMC;
-            cmd = CMD1;
-        }
-
-        bool timed_out = false;
-        while (send_cmd(cmd, 0)) {
-            if ((xTaskGetTickCount() - t0) >= MS_TO_TICKS_SAFE(SD_INIT_TIMEOUT_MS)) {
-                timed_out = true;
-                break;
-            }
-            if ((xTaskGetTickCount() - t0) >= 1) {
-                vTaskDelay(1);
-            }
-        }
-
-        if (timed_out) {
-            ty = 0;
+        if (attempt < 3) {
+            vTaskDelay(1);
         }
     }
+    t0 = xTaskGetTickCount();
 
-    if (ty) {
-        /* CMD59 already sent before ACMD41 (Bug #13 fix). */
-        if (!(ty & CT_BLOCK) && send_cmd(CMD16, 512) != 0) {
+    if (cmd8_r1 == 1) {
+        if (ocr[2] == 0x01 && ocr[3] == 0xAA) {
+#ifdef SD_DATA_CRC16_CALC_ON
+            BYTE crc_reply = init_send_cmd(CMD59, 1, NULL, 0);
+            if (crc_reply > 1) {
+                ESP_LOGW(TAG, "INIT CMD59 R1=0x%02X", (unsigned)crc_reply);
+            }
+#endif
+            if (init_wait_ready(ACMD41, 1UL << 30, t0)) {
+                BYTE cmd58_r1 = init_send_cmd(CMD58, 0, ocr, 0);
+                if (cmd58_r1 == 0) {
+                    ty = (ocr[0] & 0x40) ? (CT_SD2 | CT_BLOCK) : CT_SD2;
+                } else {
+                    ESP_LOGE(TAG, "INIT CMD58 failed: R1=0x%02X", (unsigned)cmd58_r1);
+                }
+            }
+        } else {
+            ESP_LOGE(TAG, "INIT CMD8: expected R7 suffix 01 AA, got %02X %02X",
+                     (unsigned)ocr[2], (unsigned)ocr[3]);
+        }
+    } else if (cmd8_r1 == 0x05) {
+#ifdef SD_DATA_CRC16_CALC_ON
+        BYTE crc_reply = init_send_cmd(CMD59, 1, NULL, 0);
+        if (crc_reply > 1) {
+            ESP_LOGW(TAG, "INIT CMD59 R1=0x%02X", (unsigned)crc_reply);
+        }
+#endif
+        BYTE prefix;
+        bool sent;
+        BYTE probe = init_poll_cmd(ACMD41, 0, &prefix, &sent);
+        if (probe <= 1) {
+            ty = CT_SD1;
+            cmd = ACMD41;
+        } else if (probe == 0x05) {
+            ty = CT_MMC;
+            cmd = CMD1;
+        } else if (sent) {
+            ESP_LOGE(TAG, "INIT legacy ACMD41 failed: R1=0x%02X", (unsigned)probe);
+        } else {
+            ESP_LOGE(TAG, "INIT legacy CMD55 failed: R1=0x%02X", (unsigned)prefix);
+        }
+        if (ty && !init_wait_ready(cmd, 0, t0)) {
+            ty = 0;
+        }
+    } else {
+        ESP_LOGE(TAG, "INIT CMD8 failed: R1=0x%02X, no legacy fallback", (unsigned)cmd8_r1);
+    }
+
+    if (ty && !(ty & CT_BLOCK)) {
+        BYTE cmd16_r1 = init_send_cmd(CMD16, 512, NULL, 0);
+        if (cmd16_r1 != 0) {
+            ESP_LOGE(TAG, "INIT CMD16 failed: R1=0x%02X", (unsigned)cmd16_r1);
             ty = 0;
         }
     }
@@ -544,7 +689,6 @@ static DSTATUS ff_sd_spi_initialize(BYTE pdrv)
         /* Сбрасываем NOINIT и PROTECT, PROTECT выставим по CMD13 */
         Stat = (DSTATUS)(Stat & (DSTATUS)~(STA_NOINIT | STA_PROTECT));
         spi_set_speed(true);
-        ESP_LOGI(TAG, "SD card initialized, type=0x%02X", ty);
 
         BYTE r1_lock = send_cmd(CMD13, 0);
         BYTE r2_lock = spi_recv();
@@ -654,12 +798,14 @@ static DRESULT ff_sd_spi_read(BYTE pdrv, BYTE *buff, DWORD sector, UINT count)
                     vTaskDelay(1);
                 }
             } while (--count);
-            send_cmd(CMD12, 0);
-            /* Bug #8 fix: use SD_WAIT_READY_MS (500 ms) instead of
-             * SD_READ_TOKEN_TIMEOUT_MS (200 ms) after CMD12. CMD12 stops a
-             * multi-block read and the card may be busy finalizing the
-             * transfer for longer than a single data-token timeout. */
-            wait_ready(SD_WAIT_READY_MS);
+            BYTE stop_r1 = send_cmd(CMD12, 0);
+            /* Attempt to let the card leave busy even if its R1 was bad. */
+            bool ready = wait_ready(SD_WAIT_READY_MS);
+            if (stop_r1 != 0 || !ready) {
+                ESP_LOGE(TAG, "CMD12 stop failed: R1=0x%02X ready=%u",
+                         (unsigned)stop_r1, (unsigned)ready);
+                count = 1;
+            }
         }
     }
     deselect();
@@ -1172,6 +1318,23 @@ esp_err_t sd_spi_bus_init(void)
         return err;
     }
 
+    /* SDK configures the HSPI pins. Poll W0 in full duplex, without
+     * separate CMD/ADDR/DUMMY/MISO phases. In particular, keep USR_MISO
+     * clear: enabling it reproduced the CMD8 failure on ESP8285. */
+    SPI1.ctrl.val = 0;
+    SPI1.ctrl1.val = 0;
+    SPI1.ctrl2.val = 0;
+    SPI1.user.val = 0;
+    SPI1.user.duplex = 1;
+    SPI1.user.ck_i_edge = 1;
+    SPI1.user.usr_mosi = 1;
+    SPI1.user1.val = 0;
+    hspi_set_data_bitlen(7);
+    s_hspi_fifo_length = false;
+    SPI1.pin.ck_idle_edge = 0;
+    SPI1.pin.cs0_dis = 1;
+    SPI1.pin.cs1_dis = 1;
+    SPI1.pin.cs2_dis = 1;
     s_hw_initialized = true;
     return ESP_OK;
 }
@@ -1187,9 +1350,23 @@ esp_err_t sd_spi_bus_deinit(void)
         return ESP_ERR_TIMEOUT;
     }
 
+    if (s_disk_registered) {
+        xSemaphoreGive(s_spi_mutex);
+        ESP_LOGE(TAG, "Cannot deinit HSPI while the SD disk is registered");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t err = ESP_OK;
     if (s_hw_initialized) {
-        spi_deinit(HSPI_HOST);
-        s_hw_initialized = false;
+        /* SDK spi_deinit() waits on USR without its own timeout. */
+        if (!hspi_wait_idle()) {
+            err = ESP_ERR_TIMEOUT;
+        } else {
+            err = spi_deinit(HSPI_HOST);
+            if (err == ESP_OK) {
+                s_hw_initialized = false;
+            }
+        }
     }
 
     /* Bug #15 fix (variant A): do NOT delete the mutex. It stays alive for
@@ -1199,7 +1376,7 @@ esp_err_t sd_spi_bus_deinit(void)
      * blocked in xSemaphoreTake at the same time. */
     xSemaphoreGive(s_spi_mutex);
 
-    return ESP_OK;
+    return err;
 }
 
 /* ─── Уровень 1: Диск ─── */
@@ -1220,7 +1397,7 @@ esp_err_t sd_spi_diskio_register(BYTE pdrv, const sd_spi_config_t *config)
         return ESP_ERR_TIMEOUT;
     }
 
-    if (s_disk_registered) {
+    if (!s_hw_initialized || s_disk_registered) {
         xSemaphoreGive(s_spi_mutex);
         return ESP_ERR_INVALID_STATE;
     }
@@ -1261,21 +1438,25 @@ esp_err_t sd_spi_diskio_register(BYTE pdrv, const sd_spi_config_t *config)
     return ESP_OK;
 }
 
-void sd_spi_diskio_unregister(BYTE pdrv)
+static esp_err_t sd_diskio_unregister_checked(BYTE pdrv)
 {
-    if (pdrv != 0 || s_spi_mutex == NULL) {
-        return;
+    if (pdrv != 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s_spi_mutex == NULL) {
+        return ESP_ERR_INVALID_STATE;
     }
 
     if (xSemaphoreTake(s_spi_mutex, pdMS_TO_TICKS(SD_MUTEX_TIMEOUT_MS)) != pdTRUE) {
-        ESP_LOGE(TAG, "Cannot unregister — driver busy");
-        return;
+        return ESP_ERR_TIMEOUT;
     }
 
-    if (cs_pin != GPIO_NUM_MAX && select_card()) {
-        deselect();
-    } else if (cs_pin != GPIO_NUM_MAX) {
-        ESP_LOGW(TAG, "SD card not ready before unregister");
+    if (s_disk_registered && cs_pin != GPIO_NUM_MAX && !(Stat & STA_NOINIT)) {
+        if (select_card()) {
+            deselect();
+        } else {
+            ESP_LOGW(TAG, "SD card not ready before unregister");
+        }
     }
 
     if (s_disk_registered) {
@@ -1301,38 +1482,91 @@ void sd_spi_diskio_unregister(BYTE pdrv)
     CardType = 0;
 
     xSemaphoreGive(s_spi_mutex);
+    return ESP_OK;
+}
+
+void sd_spi_diskio_unregister(BYTE pdrv)
+{
+    /* Compatibility API for manually registered disks. A VFS-owned disk
+     * must go through esp_vfs_fat_sd_spi_unmount(). */
+    esp_err_t err = s_mount_stage != SD_MOUNT_NONE
+                        ? ESP_ERR_INVALID_STATE : sd_diskio_unregister_checked(pdrv);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SD disk unregister failed: %s", esp_err_to_name(err));
+    }
 }
 
 /* ─── Уровень 2: VFS ─── */
+
+static esp_err_t sd_mount_cleanup(BYTE pdrv)
+{
+    char drv[3] = {(char)('0' + pdrv), ':', 0};
+    if (s_mount_stage == SD_MOUNT_FAT) {
+        FRESULT res = f_mount(NULL, drv, 0);
+        if (res != FR_OK) {
+            ESP_LOGE(TAG, "Failed to detach FATFS (%d)", res);
+            return ESP_FAIL;
+        }
+        s_mount_stage = SD_MOUNT_VFS;
+    }
+    if (s_mount_stage == SD_MOUNT_VFS) {
+        esp_err_t err = esp_vfs_fat_unregister_path(s_mount_path);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "VFS unregister failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        s_mount_stage = SD_MOUNT_DISK;
+    }
+    if (s_mount_stage == SD_MOUNT_DISK) {
+        esp_err_t err = sd_diskio_unregister_checked(pdrv);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "SD disk unregister failed: %s", esp_err_to_name(err));
+            return err;
+        }
+        s_mount_stage = SD_MOUNT_BUS;
+    }
+    if (s_mount_stage == SD_MOUNT_BUS) {
+        if (s_mount_owns_bus) {
+            esp_err_t err = sd_spi_bus_deinit();
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "HSPI deinit failed: %s", esp_err_to_name(err));
+                return err;
+            }
+        }
+        s_mount_stage = SD_MOUNT_NONE;
+        s_mount_owns_bus = false;
+        s_mount_path[0] = '\0';
+    }
+    return ESP_OK;
+}
 
 esp_err_t esp_vfs_fat_sd_spi_mount(const char *base_path, BYTE pdrv,
                                    const sd_spi_config_t *config,
                                    size_t max_files)
 {
-    if (base_path == NULL || config == NULL || max_files == 0 || pdrv != 0) {
+    if (base_path == NULL || config == NULL || max_files == 0 || pdrv != 0 ||
+        strlen(base_path) >= sizeof(s_mount_path)) {
         return ESP_ERR_INVALID_ARG;
     }
-
-    /* Bug #10 fix: reject duplicate mount. A previous mount() that succeeded
-     * (or failed partway through after esp_vfs_fat_register) would leave the
-     * VFS path and FATFS context in an inconsistent state; a second mount()
-     * would either leak them or fail inside esp_vfs_fat_register with a
-     * confusing error. Force the caller to unmount() first. */
-    if (s_vfs_mounted) {
-        ESP_LOGE(TAG, "SD VFS already mounted — unmount first");
+    if (s_mount_stage != SD_MOUNT_NONE) {
+        ESP_LOGE(TAG, "SD mount already active or awaiting cleanup — unmount first");
         return ESP_ERR_INVALID_STATE;
     }
 
+    bool owns_bus = !s_hw_initialized;
     esp_err_t err = sd_spi_bus_init();
     if (err != ESP_OK) {
         return err;
     }
+    strcpy(s_mount_path, base_path); /* length checked above */
+    s_mount_stage = SD_MOUNT_BUS;
+    s_mount_owns_bus = owns_bus;
 
     err = sd_spi_diskio_register(pdrv, config);
     if (err != ESP_OK) {
-        sd_spi_bus_deinit();
-        return err;
+        goto rollback;
     }
+    s_mount_stage = SD_MOUNT_DISK;
 
     /*
      * FatFs R0.13c: f_mount НЕ возвращает FR_WRITE_PROTECTED из‑за STA_PROTECT.
@@ -1341,9 +1575,8 @@ esp_err_t esp_vfs_fat_sd_spi_mount(const char *base_path, BYTE pdrv,
     DSTATUS st = disk_initialize(pdrv);
     if (st & STA_NOINIT) {
         ESP_LOGE(TAG, "disk_initialize failed");
-        sd_spi_diskio_unregister(pdrv);
-        sd_spi_bus_deinit();
-        return ESP_FAIL;
+        err = ESP_FAIL;
+        goto rollback;
     }
 
     if (st & STA_PROTECT) {
@@ -1355,25 +1588,21 @@ esp_err_t esp_vfs_fat_sd_spi_mount(const char *base_path, BYTE pdrv,
         if (config->pwd_len > SD_PWD_MAX_LEN) {
             ESP_LOGE(TAG, "SD password too long: %u bytes, max %d",
                      (unsigned)config->pwd_len, SD_PWD_MAX_LEN);
-            sd_spi_diskio_unregister(pdrv);
-            sd_spi_bus_deinit();
-            return ESP_ERR_INVALID_ARG;
+            err = ESP_ERR_INVALID_ARG;
+            goto rollback;
         }
         if (config->password && config->pwd_len > 0) {
             ESP_LOGI(TAG, "Attempting unlock (len=%u)...", (unsigned)config->pwd_len);
             err = sd_spi_unlock(pdrv, (const uint8_t *)config->password, config->pwd_len);
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Unlock failed: %s", esp_err_to_name(err));
-                sd_spi_diskio_unregister(pdrv);
-                sd_spi_bus_deinit();
-                return err;
+                goto rollback;
             }
             ESP_LOGI(TAG, "SD card unlocked");
         } else {
             ESP_LOGW(TAG, "No password in sd_spi_config_t — cannot unlock");
-            sd_spi_diskio_unregister(pdrv);
-            sd_spi_bus_deinit();
-            return ESP_ERR_INVALID_STATE;
+            err = ESP_ERR_INVALID_STATE;
+            goto rollback;
         }
     }
 
@@ -1383,26 +1612,26 @@ esp_err_t esp_vfs_fat_sd_spi_mount(const char *base_path, BYTE pdrv,
     err = esp_vfs_fat_register(base_path, drv, max_files, &fs);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "Failed to register FATFS (%d)", err);
-        sd_spi_diskio_unregister(pdrv);
-        sd_spi_bus_deinit();
-        return err;
+        goto rollback;
     }
 
+    /* f_mount() can register the pointer before the initial mount fails. */
+    s_mount_stage = SD_MOUNT_FAT;
     FRESULT res = f_mount(fs, drv, 1);
     if (res != FR_OK) {
         ESP_LOGE(TAG, "Failed to mount FATFS (%d)", res);
-        esp_vfs_fat_unregister_path(base_path);
-        sd_spi_diskio_unregister(pdrv);
-        sd_spi_bus_deinit();
-        return ESP_FAIL;
+        err = ESP_FAIL;
+        goto rollback;
     }
 
-    /* Bug #10 fix: mark VFS as mounted only after f_mount succeeds, so a
-     * partial mount (failed before this point) does not block a retry. */
-    s_vfs_mounted = true;
-
-    ESP_LOGI(TAG, "SD Card mounted successfully at %s", base_path);
+    ESP_LOGI(TAG, "SD Card mounted successfully at %s (HSPI FIFO64: 8 x 64 B per sector, no DMA)", base_path);
     return ESP_OK;
+
+rollback:
+    {
+        esp_err_t cleanup_err = sd_mount_cleanup(pdrv);
+        return cleanup_err == ESP_OK ? err : cleanup_err;
+    }
 }
 
 esp_err_t esp_vfs_fat_sd_spi_unmount(const char *base_path, BYTE pdrv)
@@ -1410,40 +1639,13 @@ esp_err_t esp_vfs_fat_sd_spi_unmount(const char *base_path, BYTE pdrv)
     if (base_path == NULL || pdrv != 0) {
         return ESP_ERR_INVALID_ARG;
     }
-
-    esp_err_t ret = ESP_OK;
-
-    char drv[3] = {(char)('0' + pdrv), ':', 0};
-    FRESULT res = f_mount(NULL, drv, 0);
-    if (res != FR_OK) {
-        ESP_LOGE(TAG, "Failed to unmount FATFS (%d)", res);
-        ret = ESP_FAIL;
+    if (s_mount_stage == SD_MOUNT_NONE || strcmp(s_mount_path, base_path) != 0) {
+        return ESP_ERR_INVALID_STATE;
     }
 
-    esp_err_t uerr = esp_vfs_fat_unregister_path(base_path);
-    if (uerr != ESP_OK) {
-        ESP_LOGE(TAG, "VFS unregister failed: %s", esp_err_to_name(uerr));
-        if (ret == ESP_OK) {
-            ret = uerr;
-        }
-    }
-
-    sd_spi_diskio_unregister(pdrv);
-
-    esp_err_t derr = sd_spi_bus_deinit();
-    if (derr != ESP_OK) {
-        ESP_LOGE(TAG, "bus_deinit failed: %s", esp_err_to_name(derr));
-        if (ret == ESP_OK) {
-            ret = derr;
-        }
-    }
-
-    /* Bug #10 fix: clear the VFS-mounted flag so a new mount() can proceed.
-     * Cleared last, after all resources are released. */
-    s_vfs_mounted = false;
-
-    if (ret == ESP_OK) {
+    esp_err_t err = sd_mount_cleanup(pdrv);
+    if (err == ESP_OK) {
         ESP_LOGI(TAG, "SD card safely unmounted");
     }
-    return ret;
+    return err;
 }

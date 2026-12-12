@@ -1,7 +1,7 @@
 // Storage module — SPIFFS and SD card mount/unmount
 // Supports: SPIFFS only, SD only, SPIFFS + SD (dual mode)
 // SD card uses HSPI hardware: MOSI=GPIO13, MISO=GPIO12, SCLK=GPIO14
-// Only CS pin is configurable (default GPIO5).
+// SD CS and optional Card Detect GPIO are configured in Menuconfig.
 
 #include "smart_ap_common.h"
 
@@ -21,6 +21,31 @@
 #include "esp_vfs_fat.h"
 #endif
 
+#if STORAGE_USES_SD && defined(CONFIG_SMART_AP_SD_CD_HARDWARE)
+#include "driver/gpio.h"
+#include "freertos/task.h"
+
+#ifndef CONFIG_SMART_AP_SD_CD_GPIO
+#error "Select a Card Detect GPIO in Menuconfig"
+#endif
+#define SD_CARD_DETECT_GPIO CONFIG_SMART_AP_SD_CD_GPIO
+
+#if SD_CARD_DETECT_GPIO != 4 && SD_CARD_DETECT_GPIO != 5 && \
+    SD_CARD_DETECT_GPIO != 9 && SD_CARD_DETECT_GPIO != 10
+#error "Unsupported SD Card Detect GPIO"
+#endif
+#if (SD_CARD_DETECT_GPIO == 9 || SD_CARD_DETECT_GPIO == 10) && \
+    !defined(CONFIG_ESPTOOLPY_FLASHMODE_DIO) && !defined(CONFIG_ESPTOOLPY_FLASHMODE_DOUT)
+#error "GPIO9/10 Card Detect requires DIO or DOUT flash mode"
+#endif
+#if CONFIG_SMART_AP_SD_CS_GPIO == SD_CARD_DETECT_GPIO
+#error "SD card detect GPIO conflicts with SD CS"
+#endif
+#if defined(CONFIG_SMART_AP_BUZZER_ENABLED) && CONFIG_SMART_AP_BUZZER_GPIO == SD_CARD_DETECT_GPIO
+#error "SD card detect GPIO conflicts with the buzzer"
+#endif
+#endif
+
 // ============================================================================
 // RUNTIME STATE
 // ============================================================================
@@ -28,6 +53,50 @@
 static bool spiffs_mounted = false;
 static bool sd_mounted = false;
 static SemaphoreHandle_t s_storage_mutex = NULL;
+
+#if STORAGE_USES_SD && defined(CONFIG_SMART_AP_SD_CD_HARDWARE)
+/* Active-low mechanical contact. Boot-time check only: no ISR or hot swap. */
+static esp_err_t sd_check_card_detect_at_boot(void)
+{
+    const gpio_config_t config = {
+        .pin_bit_mask = 1ULL << SD_CARD_DETECT_GPIO,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    esp_err_t err = gpio_config(&config);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "SD Card Detect GPIO%d setup failed: %s",
+                 SD_CARD_DETECT_GPIO, esp_err_to_name(err));
+        return err;
+    }
+
+    /* Wait after enabling the pull-up, then require 3 matching samples.
+     * The extra tick covers rounding and the current tick's partial period. */
+    const TickType_t sample_delay = pdMS_TO_TICKS(10) + 1;
+    int last_level = -1;
+    unsigned stable_samples = 0;
+    for (unsigned i = 0; i < 7; ++i) {
+        vTaskDelay(sample_delay);
+        int level = gpio_get_level((gpio_num_t)SD_CARD_DETECT_GPIO);
+        if (level == last_level) {
+            ++stable_samples;
+        } else {
+            last_level = level;
+            stable_samples = 1;
+        }
+        if (stable_samples == 3) {
+            ESP_LOGI(TAG, "SD Card Detect GPIO%d=%d: %s", SD_CARD_DETECT_GPIO,
+                     level, level == 0 ? "card present" : "no card; skipping SD mount");
+            return level == 0 ? ESP_OK : ESP_ERR_NOT_FOUND;
+        }
+    }
+
+    ESP_LOGW(TAG, "SD Card Detect GPIO%d unstable; skipping SD mount", SD_CARD_DETECT_GPIO);
+    return ESP_ERR_TIMEOUT;
+}
+#endif
 
 // ============================================================================
 // INIT — mount configured storage backends
@@ -79,6 +148,17 @@ esp_err_t storage_init(void)
 #endif // STORAGE_USES_SPIFFS
 
 #if STORAGE_USES_SD
+#ifdef CONFIG_SMART_AP_SD_CD_HARDWARE
+    ret = sd_check_card_detect_at_boot();
+    if (ret != ESP_OK)
+    {
+#if !STORAGE_USES_SPIFFS
+        return ret;
+#else
+        goto sd_mount_done;
+#endif
+    }
+#endif // CONFIG_SMART_AP_SD_CD_HARDWARE
     ESP_LOGI(TAG, "Mounting SD card (CS=GPIO%d)...", CONFIG_SMART_AP_SD_CS_GPIO);
 
     {

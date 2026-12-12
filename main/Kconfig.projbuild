@@ -379,17 +379,116 @@ menu "SMART AP Configuration"
 
         # --- SD card settings ---
 
-        config SMART_AP_SD_CS_GPIO
-            int "SD card CS GPIO"
-            default 5
+        choice SMART_AP_SD_CS_GPIO_CHOICE
+            prompt "SD card CS GPIO"
             depends on SMART_AP_STORAGE_SD || SMART_AP_STORAGE_SPIFFS_SD
+            default SMART_AP_SD_CS_GPIO5
             help
-                GPIO number for SD card Chip Select (CS).
-                HSPI data pins are fixed: MOSI=GPIO13, MISO=GPIO12, SCLK=GPIO14.
-                Only CS is configurable.
-                Recommended: GPIO5 or GPIO15.
-                WARNING: Do NOT use GPIO12/13/14 (HSPI data pins).
-                Do NOT use GPIO0/2 (boot-strapping pins).
+                Software chip select for SD. HSPI data pins stay fixed at
+                GPIO12 (MISO), GPIO13 (MOSI) and GPIO14 (SCK).
+                GPIO9/10 require DIO or DOUT flash and a compatible ESP8285 board.
+                Select SD CS first, then Buzzer GPIO, then Card Detect. Changing
+                CS can make a previously selected buzzer or detect GPIO unavailable.
+                Verify all selections against the actual wiring before flashing.
+
+            config SMART_AP_SD_CS_GPIO5
+                bool "GPIO5"
+
+            config SMART_AP_SD_CS_GPIO4
+                bool "GPIO4"
+
+            config SMART_AP_SD_CS_GPIO10
+                bool "GPIO10"
+                depends on (ESPTOOLPY_FLASHMODE_DIO || ESPTOOLPY_FLASHMODE_DOUT)
+
+            config SMART_AP_SD_CS_GPIO9
+                bool "GPIO9"
+                depends on (ESPTOOLPY_FLASHMODE_DIO || ESPTOOLPY_FLASHMODE_DOUT)
+
+        endchoice
+
+        config SMART_AP_SD_CS_GPIO
+            int
+            depends on SMART_AP_STORAGE_SD || SMART_AP_STORAGE_SPIFFS_SD
+            default 5 if SMART_AP_SD_CS_GPIO5
+            default 4 if SMART_AP_SD_CS_GPIO4
+            default 10 if SMART_AP_SD_CS_GPIO10
+            default 9 if SMART_AP_SD_CS_GPIO9
+
+        config SMART_AP_SD_CD_CAN_GPIO10
+            bool
+            default y if SMART_AP_SD_CS_GPIO != 10 && (!SMART_AP_BUZZER_ENABLED || SMART_AP_BUZZER_GPIO != 10) && (ESPTOOLPY_FLASHMODE_DIO || ESPTOOLPY_FLASHMODE_DOUT)
+
+        config SMART_AP_SD_CD_CAN_GPIO9
+            bool
+            default y if SMART_AP_SD_CS_GPIO != 9 && (!SMART_AP_BUZZER_ENABLED || SMART_AP_BUZZER_GPIO != 9) && (ESPTOOLPY_FLASHMODE_DIO || ESPTOOLPY_FLASHMODE_DOUT)
+
+        config SMART_AP_SD_CD_CAN_GPIO4
+            bool
+            default y if SMART_AP_SD_CS_GPIO != 4 && (!SMART_AP_BUZZER_ENABLED || SMART_AP_BUZZER_GPIO != 4)
+
+        config SMART_AP_SD_CD_CAN_GPIO5
+            bool
+            default y if SMART_AP_SD_CS_GPIO != 5 && (!SMART_AP_BUZZER_ENABLED || SMART_AP_BUZZER_GPIO != 5)
+
+        choice SMART_AP_SD_CARD_DETECT
+            prompt "SD card detection at boot"
+            depends on SMART_AP_STORAGE_SD || SMART_AP_STORAGE_SPIFFS_SD
+            default SMART_AP_SD_CD_SOFTWARE
+            help
+                Choose whether startup probes the card over SPI or checks a
+                dedicated mechanical card-detect contact first. Neither mode
+                automatically mounts a card inserted after startup.
+
+            config SMART_AP_SD_CD_SOFTWARE
+                bool "Software (probe via SD SPI)"
+
+            config SMART_AP_SD_CD_HARDWARE
+                bool "Hardware (Card Detect GPIO)"
+                depends on SMART_AP_SD_CD_CAN_GPIO10 || SMART_AP_SD_CD_CAN_GPIO9 || SMART_AP_SD_CD_CAN_GPIO4 || SMART_AP_SD_CD_CAN_GPIO5
+                help
+                    Use an active-low contact that closes to GND when a card is
+                    inserted. The GPIO internal pull-up is enabled in software.
+                    With no card, the SD driver is not started. A detected card
+                    still needs normal SD SPI initialization.
+        endchoice
+
+        choice SMART_AP_SD_CD_GPIO_CHOICE
+            prompt "Card Detect GPIO"
+            depends on SMART_AP_SD_CD_HARDWARE
+            default SMART_AP_SD_CD_GPIO10
+            help
+                Choose an exposed GPIO on the ESP-01E. GPIO9 and GPIO10 are
+                offered only when flash is configured for DIO or DOUT; confirm
+                that these pins are free on your ESP8285 module and board.
+                GPIO0, GPIO2 and GPIO15 are boot straps. GPIO16 is kept free
+                for deep sleep wake. The current SD CS and buzzer GPIO are hidden.
+
+            config SMART_AP_SD_CD_GPIO10
+                bool "GPIO10"
+                depends on SMART_AP_SD_CD_CAN_GPIO10
+
+            config SMART_AP_SD_CD_GPIO9
+                bool "GPIO9"
+                depends on SMART_AP_SD_CD_CAN_GPIO9
+
+            config SMART_AP_SD_CD_GPIO4
+                bool "GPIO4"
+                depends on SMART_AP_SD_CD_CAN_GPIO4
+
+            config SMART_AP_SD_CD_GPIO5
+                bool "GPIO5"
+                depends on SMART_AP_SD_CD_CAN_GPIO5
+
+        endchoice
+
+        config SMART_AP_SD_CD_GPIO
+            int
+            depends on SMART_AP_SD_CD_HARDWARE
+            default 10 if SMART_AP_SD_CD_GPIO10
+            default 9 if SMART_AP_SD_CD_GPIO9
+            default 4 if SMART_AP_SD_CD_GPIO4
+            default 5 if SMART_AP_SD_CD_GPIO5
 
         config SMART_AP_SD_BASE_PATH
             string "SD card mount point"
@@ -691,14 +790,42 @@ menu "SMART AP Configuration"
                 If enabled, hardware PWM (Timer1) is used,
                 CPU is completely free.
 
-        config SMART_AP_BUZZER_GPIO
-            int "Buzzer GPIO number"
+        choice SMART_AP_BUZZER_GPIO_CHOICE
+            prompt "Buzzer GPIO number"
             depends on SMART_AP_BUZZER_ENABLED
-            range 0 16
-            default 4
+            default SMART_AP_BUZZER_GPIO4
             help
-                GPIO number connected to the buzzer.
-                GPIO4 on ESP-01M is on the TX pin (switchable).
+                GPIO connected to the buzzer. When SD is enabled its CS GPIO
+                is not selectable here. GPIO9/10 require DIO or DOUT flash
+                and a compatible ESP8285 board. GPIO16 is reserved for wake.
+                Changing this selection may invalidate the Card Detect GPIO;
+                verify the selections against the wiring before flashing.
+
+            config SMART_AP_BUZZER_GPIO4
+                bool "GPIO4"
+                depends on (!(SMART_AP_STORAGE_SD || SMART_AP_STORAGE_SPIFFS_SD) || SMART_AP_SD_CS_GPIO != 4)
+
+            config SMART_AP_BUZZER_GPIO5
+                bool "GPIO5"
+                depends on (!(SMART_AP_STORAGE_SD || SMART_AP_STORAGE_SPIFFS_SD) || SMART_AP_SD_CS_GPIO != 5)
+
+            config SMART_AP_BUZZER_GPIO10
+                bool "GPIO10"
+                depends on (!(SMART_AP_STORAGE_SD || SMART_AP_STORAGE_SPIFFS_SD) || SMART_AP_SD_CS_GPIO != 10) && (ESPTOOLPY_FLASHMODE_DIO || ESPTOOLPY_FLASHMODE_DOUT)
+
+            config SMART_AP_BUZZER_GPIO9
+                bool "GPIO9"
+                depends on (!(SMART_AP_STORAGE_SD || SMART_AP_STORAGE_SPIFFS_SD) || SMART_AP_SD_CS_GPIO != 9) && (ESPTOOLPY_FLASHMODE_DIO || ESPTOOLPY_FLASHMODE_DOUT)
+
+        endchoice
+
+        config SMART_AP_BUZZER_GPIO
+            int
+            depends on SMART_AP_BUZZER_ENABLED
+            default 4 if SMART_AP_BUZZER_GPIO4
+            default 5 if SMART_AP_BUZZER_GPIO5
+            default 10 if SMART_AP_BUZZER_GPIO10
+            default 9 if SMART_AP_BUZZER_GPIO9
 
         config SMART_AP_BUZZER_ACTIVE_HIGH
             int "Buzzer active level (1=HIGH, 0=LOW)"

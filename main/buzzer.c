@@ -103,6 +103,8 @@ void beep_task(void *pvParameters)
             continue;
 
         ESP_LOGI(TAG, "Beeper: start beeping");
+        //  extern void mxr_dump(void);
+   // mxr_dump();
 
         int64_t end_us = esp_timer_get_time() + (int64_t)CONFIG_SMART_AP_BEEP_TOTAL_SEC * 1000000LL;
 
@@ -157,8 +159,14 @@ esp_err_t beep_handler(httpd_req_t *req)
     {
         if (is_js)
         {
-            // New component: HTTPD_TYPE_JSON is defined as "application/json"
+            // Bug #10.3 fix: return HTTP 429 Too Many Requests instead of
+            // 200 OK when the buzzer is already beeping. The JSON body
+            // stays the same ({"status":"busy"}) so the existing client JS
+            // (which checks j.status, not HTTP code) keeps working, but
+            // well-behaved HTTP clients now get a semantically correct
+            // status code indicating the resource is busy.
             httpd_resp_set_type(req, HTTPD_TYPE_JSON);
+            httpd_resp_set_status(req, "429 Too Many Requests");
             httpd_resp_send(req, "{\"status\":\"busy\"}", HTTPD_RESP_USE_STRLEN);
         }
         else
